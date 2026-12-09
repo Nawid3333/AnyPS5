@@ -10,6 +10,7 @@
 #include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
 #include "prx/libc/include/HeapDiagnostics.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/SonyCrt.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +49,16 @@ Slot MessagesSlot(const void* self, Slot GuestLocale::MessagesVtable::*member, c
     const Slot slot = reinterpret_cast<const GuestLocale::MessagesVtable*>(facet->vtable)->*member;
     if (slot == nullptr) throw std::invalid_argument(std::string(function) + ": empty vtable slot");
     return slot;
+}
+
+bool TerminatedWithin(const char* message, std::size_t size) {
+    if (message == nullptr) return false;
+    for (std::size_t index = 0;; ++index) {
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, message + index, sizeof(byte))) GuestFault_nid_no_patch("_Fail_s");
+        if (byte == '\0') return true;
+        if (index == size) return false;
+    }
 }
 
 }
@@ -679,9 +690,11 @@ int APS5_VABI _Fac_tidy_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fail_s_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Fail_s_nid_postfix(const char* message, std::size_t size) {
+    constexpr int Erange = 34;
+    constexpr const char* BadMessage = "constraint handler: bad message";
+    SonyInvokeConstraintHandler_nid_no_patch(TerminatedWithin(message, size) ? message : BadMessage, nullptr, Erange);
+    return Erange;
 }
 
 int APS5_VABI _Fgpos_nid_postfix() {
