@@ -17,10 +17,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -47,6 +50,24 @@ void noteRingPacket(std::uint32_t queueId, std::uint64_t serial, std::uint32_t o
         if ((header & 0xfcu) == 0 || sub == 0x0b || sub == 0x0c) return;
     }
     ringOrder.afterDispatch = false;
+}
+
+void reportObjectPrimitiveIdDraw(const Registers& context) {
+    const auto payload = readRegister(context, 0x2a6);
+    if ((payload & 1u) == 0) return;
+    const auto targets = readRegister(context, 0x8e);
+    const auto info = readRegister(context, 0x385);
+    static std::mutex lock;
+    static std::set<std::array<std::uint32_t, 6>> seen;
+    static std::uint64_t draws = 0;
+    static std::uint64_t toTarget7 = 0;
+    const std::lock_guard guard(lock);
+    ++draws;
+    if ((targets >> 28u) != 0) ++toTarget7;
+    const bool added = seen.size() < 64 && seen.insert({payload, readRegister(context, 0x20d), targets, readRegister(context, 0x8f), info, readRegister(context, 0x203)}).second;
+    if (!added && (draws & (draws - 1)) != 0) return;
+    std::fprintf(stderr, "[id-draw] draws %llu, with target 7 enabled %llu: VGT_DRAW_PAYLOAD_CNTL 0x%x PA_CL_OBJPRIM_ID_CNTL 0x%x CB_TARGET_MASK 0x%x CB_SHADER_MASK 0x%x DB_SHADER_CONTROL 0x%x CB_COLOR7_INFO 0x%x (format %u, number type %u)\n",
+        static_cast<unsigned long long>(draws), static_cast<unsigned long long>(toTarget7), payload, readRegister(context, 0x20d), targets, readRegister(context, 0x8f), readRegister(context, 0x203), info, (info >> 2u) & 0x1fu, (info >> 8u) & 7u);
 }
 
 bool orderedFills() {
@@ -615,6 +636,7 @@ void Driver::execute(Submission& submission) {
                 try {
                     std::string rejected;
                     DrawSplit split;
+                    reportObjectPrimitiveIdDraw(queue.context);
                     auto verdict = draw(queue, packet, submission, cursor, rejected, split);
                     if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
