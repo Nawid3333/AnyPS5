@@ -34,31 +34,46 @@ using AgcDriver::Graphics::StorageTexture;
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
-constexpr std::size_t RowBytes = Width * 8u;
+constexpr std::uint32_t TileLinear = 0;
+constexpr std::uint32_t TileRenderX64KiB = 27;
+constexpr std::size_t TexelBytes = 8;
+constexpr std::uint32_t GroupTexels = 8;
+constexpr std::size_t RowBytes = Width * TexelBytes;
 constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::size_t SurfaceBytes = 2 * BlockBytes;
 constexpr std::uint32_t SmallHeight = 8;
 constexpr std::uint32_t OverhangingHeight = 136;
 constexpr std::size_t BesideOffset = 0x8000;
 constexpr std::size_t BesideBytes = 0x100;
+constexpr std::size_t PageBytes = 0x1000;
+constexpr std::size_t WrittenPageOffset = 0x9000;
 constexpr std::uint8_t CpuByte = 0x5a;
 
 alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u, 0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u};
 
-std::array<std::uint32_t, 8> LinearDescriptor(const void* texels, std::uint32_t height) {
+struct Surface {
+    const char* name;
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t tileMode;
+};
+
+std::array<std::uint32_t, 8> Descriptor(const void* texels, const Surface& surface) {
+    const auto width = surface.width;
+    const auto height = surface.height;
     const auto address = reinterpret_cast<std::uintptr_t>(texels);
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (FormatRgba16Float << 20u) | (((Width - 1u) & 3u) << 30u),
-        ((Width - 1u) >> 2u) | ((height - 1u) << 14u),
-        0xfacu | (Type2D << 28u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (FormatRgba16Float << 20u) | (((width - 1u) & 3u) << 30u),
+        ((width - 1u) >> 2u) | ((height - 1u) << 14u),
+        0xfacu | (surface.tileMode << 20u) | (Type2D << 28u),
         0u, 0u, 0u, 0u,
     };
 }
 
-void Dispatch(std::uint8_t* texels, std::uint32_t height) {
+void Dispatch(std::uint8_t* texels, const Surface& surface, std::uint32_t groupsWide, std::uint32_t groupsHigh) {
     std::vector<std::uint32_t> data;
-    const auto texture = LinearDescriptor(texels, height);
+    const auto texture = Descriptor(texels, surface);
     data.insert(data.end(), texture.begin(), texture.end());
     data.resize(14, 0u);
     data[13] = 7u;
@@ -76,10 +91,18 @@ void Dispatch(std::uint8_t* texels, std::uint32_t height) {
     const std::array<std::uint32_t, 1> resource{(static_cast<std::uint32_t>(data.size()) << 1u) | (7u << 7u) | (1u << 11u)};
     registers(0x213, resource);
     registers(0x240, data);
-    words.insert(words.end(), {0xc0031500u, Width / 8u, height / 8u, 1u, 0x41u});
+    words.insert(words.end(), {0xc0031500u, groupsWide, groupsHigh, 1u, 0x41u});
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void Dispatch(std::uint8_t* texels, const Surface& surface) {
+    Dispatch(texels, surface, surface.width / GroupTexels, surface.height / GroupTexels);
+}
+
+void Dispatch(std::uint8_t* texels, std::uint32_t height) {
+    Dispatch(texels, Surface{"linear", Width, height, TileLinear});
 }
 
 class GuestSurface {
@@ -209,6 +232,32 @@ bool CpuBytesSurviveOverImage(const Image& image) {
     return Report(std::string(image.name) + ", written over", FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
 }
 
+enum class NextUse { CpuRead, Dispatch };
+
+bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool requireWatch) {
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    GuestSurface reference;
+    Dispatch(reference.Data(), image);
+    StorageTexture::FlushAllPending("test");
+    Read(reference.Data(), bytes);
+    Require(std::any_of(reference.Data() + WrittenPageOffset, reference.Data() + WrittenPageOffset + PageBytes, [](std::uint8_t byte) { return byte != 0; }), "storage kept beside a CPU write: the reference dispatch stored nothing");
+    std::vector<std::uint8_t> expected(reference.Data(), reference.Data() + bytes);
+    std::fill_n(expected.begin() + WrittenPageOffset, PageBytes, CpuByte);
+
+    GuestSurface surface;
+    Dispatch(surface.Data(), image);
+    Require(std::all_of(surface.Data(), surface.Data() + bytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the CPU's write, so none was pending");
+    if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+        Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
+        std::cout << "storage kept beside a CPU write, " << image.name << ", one page written, " << name << ": not run, the image is outside the write watch\n";
+        return true;
+    }
+    std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
+    if (use == NextUse::Dispatch) Dispatch(surface.Data(), image, 1, 1);
+    Read(surface.Data(), bytes);
+    return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -237,6 +286,14 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::NeighbourDispatched, "neighbour written and dispatched", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             passed = CpuBytesSurviveOverImage(image) && passed;
+        }
+        constexpr std::array<Surface, 2> surfaces{{
+            {"a linear image of two blocks", 256, 64, TileLinear},
+            {"a tiled image of two blocks", 128, 128, TileRenderX64KiB},
+        }};
+        for (const auto& surface : surfaces) {
+            passed = OtherPagesSurvive(surface, NextUse::CpuRead, "read by the CPU", requireWatch) && passed;
+            passed = OtherPagesSurvive(surface, NextUse::Dispatch, "dispatched again", requireWatch) && passed;
         }
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
