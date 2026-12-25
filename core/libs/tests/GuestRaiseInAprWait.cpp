@@ -40,7 +40,7 @@ static void Await(TPredicate predicate, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
     while (!predicate()) {
         Check(std::chrono::steady_clock::now() < deadline, what);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::yield();
     }
 }
 
