@@ -15,6 +15,7 @@ static constexpr int SigUsr1 = 30;
 static constexpr int Raises = 3;
 static constexpr int RaisesBesideTheLock = 1000;
 static constexpr auto Limit = std::chrono::seconds(5);
+static constexpr auto LifetimeLimit = std::chrono::seconds(20);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
 static constexpr std::uint64_t Written = 7;
@@ -42,6 +43,13 @@ static void Await(TPredicate predicate, const char* what) {
         Check(std::chrono::steady_clock::now() < deadline, what);
         std::this_thread::yield();
     }
+}
+
+static void ExitAfterLifetimeLimit() {
+    std::thread([] {
+        std::this_thread::sleep_for(LifetimeLimit);
+        Check(false, "the test did not end within its time limit");
+    }).detach();
 }
 
 static void APS5_VABI Handler(int, void*) {
@@ -92,6 +100,7 @@ static void RaiseWhileTheWaitLocksAndUnlocks() {
 }
 
 int main() {
+    ExitAfterLifetimeLimit();
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "install the handler");
     finishedSubmission = SubmitWaitOn(writtenLabel);
     submission = SubmitWaitOn(label);
