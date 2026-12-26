@@ -1,0 +1,368 @@
+# Written into one commit on a ci/ branch of this fork, for the round check-ed9e8920-release-26130613-18320. It tests that commit and writes nowhere outside the run. This file never
+# belongs into a pull request.
+name: Lab CI
+
+on:
+  push:
+    branches: ['ci/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-ci-check-ed9e8920-release-26130613-18320
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.platform }} ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, part: 1, parts: 1, os: ubuntu-latest, shell: bash }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      LAB_PLATFORM: ${{ matrix.platform }}
+      LAB_PART: ${{ matrix.part }}
+      LAB_PARTS: ${{ matrix.parts }}
+      LAB_TIMEOUT: ${{ matrix.platform == 'asan' && 300 || 120 }}
+      LAB_PASSED_OUTPUT: ${{ matrix.platform == 'asan' && 200000 || 1024 }}
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Write the driver script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/lab.py" <<'LAB_PY'
+          """The part of tools/anyps5_fork_ci.py and tools/anyps5_remote_check.py that runs on a machine of GitHub or CircleCI, in the AnyPS5 checkout
+          of a commit on a ci/ branch.
+
+              lab.py source                     take our CI files out of the checkout and note which tree is tested
+              lab.py configure                  CMake for LAB_PLATFORM: linux, clang, asan or windows
+              lab.py select [--names FILE]      the tests of this part (LAB_PART of LAB_PARTS) and what they need
+              lab.py build                      build that
+              lab.py test                       run them; late ones again alone, failed ones three times alone, those that fail again on the parent commit
+
+          inputs.json, written by the tool that pushed the commit:
+              tests         {platform: pattern}, all tests without one
+              libs          false: only the programs and files in the commands of the chosen tests, not every library
+              run           false: the build was all, no test runs
+              repeat        each test runs this often and has to pass every time
+              on_base       false: a failed test is not repeated, here or on the parent commit
+              base_results  {conditions: {test: state}} of the parent commit from earlier runs
+              template      identifies the workflow and this file
+
+          A result of the parent commit is taken from base_results instead when an earlier run noted it for the same commit under the same
+          conditions (see conditions()); anything else is built and run.
+
+          It uses AnyPS5's own tools/select_tests.py. result.json holds what happened, one status per test.
+          """
+          import contextlib
+          import hashlib
+          import importlib
+          import json
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import time
+          import xml.etree.ElementTree as ET
+          import zlib
+          from pathlib import Path
+
+          OUT = Path(os.environ["RUNNER_TEMP"]) / "lab-ci"
+          RESULT = OUT / "result.json"
+          INPUTS = OUT.parent / "inputs.json"
+          OUR_FILES = (".github/workflows/lab-ci.yml", ".circleci/config.yml")
+          MANY = 40  # more late or failed tests than this mean a broken run: no repeats
+          ALONE_LIMIT_S = 900
+          LINUX = {"ANYPS5_REQUIRE_VULKAN": "1", "GALLIUM_OVERRIDE_CPU_CAPS": "avx"}  # as upstream's Linux job; its presence counts, not its value
+          ENVIRONMENT = {"linux": LINUX, "clang": LINUX, "asan": {"ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}}
+          SANITIZERS = "-g1 -fsanitize=undefined -fno-sanitize=vptr"
+          LINUX_OPTIONS = ["-DANYPS5_ENABLE_SPIRV_TOOLS=ON", "-DANYPS5_VIDEO_OUT_TEST_DRIVER=x11"]
+          OPTIONS = {"linux": LINUX_OPTIONS, "clang": LINUX_OPTIONS, "windows": ["-DANYPS5_VIDEO_OUT_TEST_DRIVER=windows"],
+                     "asan": ["-DANYPS5_ENABLE_ASAN=ON", f"-DCMAKE_C_FLAGS={SANITIZERS}", f"-DCMAKE_CXX_FLAGS={SANITIZERS}"]}
+          FAILURE_LINES = 25
+          OWN_LIMIT = re.compile(r'(?<= )TIMEOUT "[\d.]+"')
+
+
+          def git(*command):
+              return subprocess.run(["git", *command], check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+
+
+          def note(**values):
+              known = json.loads(RESULT.read_text(encoding="utf-8")) if RESULT.exists() else {}
+              RESULT.write_text(json.dumps({**known, **values}, indent=1), encoding="utf-8")
+
+
+          def inputs(name, default=None):
+              known = json.loads(INPUTS.read_text(encoding="utf-8")) if INPUTS.exists() else {}
+              return known.get(name, default)
+
+
+          def source():
+              OUT.mkdir(parents=True, exist_ok=True)
+              commit, base = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
+              git("rm", "-q", "--ignore-unmatch", "--", *OUR_FILES)
+              note(commit=commit, base=base, tree=git("write-tree"), platform=os.environ["LAB_PLATFORM"], part=int(os.environ["LAB_PART"]))
+
+
+          def configure():
+              platform = os.environ["LAB_PLATFORM"]
+              c, cxx = ("clang", "clang++") if platform == "clang" else ("gcc", "g++")
+              return subprocess.run(["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON", f"-DCMAKE_C_COMPILER={c}", f"-DCMAKE_CXX_COMPILER={cxx}",
+                                     "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", *OPTIONS[platform]], check=False).returncode
+
+
+          def select(names=None):
+              sys.path.insert(0, "tools")
+              select_tests = importlib.import_module("select_tests")
+              build = select_tests.Build("build")
+              _, listed = build.tests()
+              every = {test["name"]: test for test in listed}
+              active = {name for name, test in every.items() if not select_tests.disabled(test)}
+              if names is None:
+                  wanted, part, parts = re.compile(inputs("tests", {}).get(os.environ["LAB_PLATFORM"], "")), int(os.environ["LAB_PART"]), int(os.environ["LAB_PARTS"])
+                  picked = {name for name in active if wanted.search(name) and zlib.crc32((build.target(every[name]) or name).encode()) % parts + 1 == part}
+                  note(total=len(active), selected=sorted(picked))
+              else:
+                  picked = active & set(names)
+              if not picked:
+                  sys.exit("lab: no test to run")
+              run, targets, _ = select_tests.plan(build, {"tests": every}, picked)
+              if inputs("libs", True):
+                  targets += build.outputs(["libs"])
+              else:
+                  ran = [every[name] for name in run.values()]
+                  named = {build.target(test) for test in ran} | {build.output(path) for test in ran for path in select_tests.paths(test.get("command") or [])}
+                  targets = build.outputs(sorted(named - {None}))
+              (Path(build.path) / "select.ninja").write_text(
+                  "include build.ninja\nbuild selected: phony " + " ".join(map(select_tests.escape, targets)) + "\n", encoding=build.encoding)
+              (Path(build.path) / "select.tests").write_text(json.dumps(run) + "\n", encoding="utf-8")
+              print(f"lab: {len(run)} of {len(listed)} tests, {len(targets)} build targets")
+
+
+          def build():
+              """Build the selection. What the first failing commands printed goes into result.json; a build past LAB_BUILD_LIMIT_S is stopped so that its cache is kept."""
+              limit, failures, said, late = float(os.environ.get("LAB_BUILD_LIMIT_S", "inf")), [], 0, False
+              until = time.monotonic() + limit
+              ninja = subprocess.Popen(["ninja", "-C", "build", "-f", "select.ninja", "-k", "0", "selected"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+              for line in ninja.stdout or ():
+                  print(line, end="", flush=True)
+                  said = FAILURE_LINES if line.startswith("FAILED") else 0 if line.startswith("[") else said - 1
+                  if said > 0 and len(failures) < 4 * FAILURE_LINES:
+                      failures.append(line.rstrip()[:400])
+                  if not late and time.monotonic() > until:
+                      late = True
+                      ninja.send_signal(signal.SIGINT)
+              code = ninja.wait()
+              if Path("build/.ninja_log").exists():
+                  shutil.copy("build/.ninja_log", OUT / "ninja.log")
+              note(build={"code": code, "late": late, "failures": failures})
+              return code
+
+
+          def outcomes(junit):
+              """{test: (passed, skipped, late or failed; the last lines it printed)}"""
+              found = {}
+              for case in ET.parse(junit).getroot().iter("testcase"):
+                  failure, skipped = case.find("failure"), case.find("skipped")
+                  said = [line.rstrip() for line in (case.findtext("system-out") or "").splitlines() if line.strip()]
+                  if failure is not None:
+                      state = "late" if "timeout" in failure.get("message", "").lower() else "failed"
+                  else:
+                      state = "skipped" if skipped is not None or case.get("status") in ("notrun", "disabled") else "passed"
+                  found[case.get("name")] = (state, said[-12:])
+              return found
+
+
+          def ctest(name, *options):
+              log, junit = (OUT / f"{name}.{kind}" for kind in ("log", "xml"))
+              junit.unlink(missing_ok=True)
+              subprocess.run([sys.executable, "tools/select_tests.py", "ctest", "build", "--output-on-failure", "--timeout", os.environ["LAB_TIMEOUT"],
+                              "--test-output-size-passed", os.environ.get("LAB_PASSED_OUTPUT", "1024"), "--output-log", str(log), "--output-junit", str(junit), *options], check=False)
+              return outcomes(junit) if junit.exists() else {}
+
+
+          def some(names):
+              path = OUT / "names.txt"
+              path.write_text("\n".join(sorted(names)) + "\n", encoding="utf-8")
+              return str(path)
+
+
+          def alone(names):
+              """Tests that ran into their time limit beside others: once more, one at a time and without a limit of their own."""
+              for file in Path("build").rglob("CTestTestfile.cmake"):
+                  text = file.read_text(encoding="utf-8")
+                  if (without := OWN_LIMIT.sub(f'TIMEOUT "{ALONE_LIMIT_S}"', text)) != text:
+                      file.write_text(without, encoding="utf-8")
+              os.environ["LAB_TIMEOUT"] = str(ALONE_LIMIT_S)
+              return ctest("alone", "--tests-from-file", some(names))
+
+
+          def again(failed):
+              """The failed tests that then pass three times in a row, each alone: what they printed when they failed."""
+              found = ctest("again", "--tests-from-file", some(failed), "--repeat", "until-fail:3") if 0 < len(failed) <= MANY else {}
+              return {name: said for name, said in failed.items() if found.get(name, ("failed",))[0] == "passed"}
+
+
+          def on_base(names):
+              """{test: absent, passed or failed} of these tests on the parent commit, built in the same folder."""
+              git("checkout", "-q", "-f", "--detach", json.loads(RESULT.read_text(encoding="utf-8"))["base"])
+              steps = (["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], ["ninja", "-C", "build", "build.ninja"],
+                       [sys.executable, __file__, "select", "--names", some(names)], [sys.executable, __file__, "build"])
+              for step in steps:
+                  done = subprocess.run(step, check=False, capture_output=step[-2:-1] == ["--names"], text=True)
+                  if done.returncode:
+                      return {name: "absent" for name in names} if "no test to run" in (done.stderr or "") else {}
+              found = ctest("base", "--repeat", "until-fail:3")
+              return {name: {"late": "failed"}.get(found[name][0], found[name][0]) if name in found else "absent" for name in names}
+
+
+          def conditions():
+              """What a test result depends on beside the commit: our workflow with its options, the machine image, the packages and the processor."""
+              linux = Path("/proc/cpuinfo")
+              if linux.exists():
+                  processor = next(line for line in linux.read_text(encoding="utf-8").splitlines() if line.startswith("model name"))
+                  packages = subprocess.run(["dpkg-query", "-W"], check=True, capture_output=True, text=True).stdout
+              else:
+                  processor, packages = os.environ["PROCESSOR_IDENTIFIER"], ""
+              parts = [os.environ[name] for name in ("LAB_PLATFORM", "ImageOS", "ImageVersion")] + [inputs("template", ""), processor, packages]
+              return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+          def noted_on_base():
+              """{test: state} of the parent commit from earlier runs under these conditions."""
+              return inputs("base_results", {}).get(conditions(), {})
+
+
+          @contextlib.contextmanager
+          def screen():
+              """A virtual screen (Xvfb) for the tests that open a window through SDL's x11 driver."""
+              ours, theirs = os.pipe()
+              with subprocess.Popen(["Xvfb", "-displayfd", str(theirs), "-screen", "0", "1920x1080x24", "-nolisten", "tcp"], pass_fds=[theirs], stderr=subprocess.DEVNULL) as server:
+                  try:
+                      os.close(theirs)
+                      number = os.read(ours, 16).decode().strip()
+                      if not number:
+                          raise RuntimeError("Xvfb did not start")
+                      os.environ["DISPLAY"] = f":{number}"
+                      yield
+                  finally:
+                      os.close(ours)
+                      server.terminate()
+
+
+          def test():
+              os.environ.update(ENVIRONMENT.get(os.environ["LAB_PLATFORM"], {}))
+              if not inputs("run", True):
+                  note(finished=True)
+                  return 0
+              repeat = inputs("repeat", 1)
+              found = ctest("tests", "--parallel", "4", *(["--repeat", f"until-fail:{repeat}"] if repeat > 1 else []))
+              skips = subprocess.run([sys.executable, "tools/check_skips.py", str(OUT / "tests.xml"), "--job", "linux"], check=False, capture_output=True, text=True, encoding="utf-8")
+              late = {name for name, (state, _) in found.items() if state == "late"}
+              repeated = alone(late) if 0 < len(late) <= MANY else {}
+              found.update({name: value for name, value in repeated.items() if name in late})
+              failed = {name: said for name, (state, said) in found.items() if state in ("late", "failed")}
+              compare = inputs("on_base", True)
+              unsteady = again(failed) if compare else {}
+              found.update({name: ("passed", said) for name, said in unsteady.items()})
+              failed = {name: said for name, said in failed.items() if name not in unsteady}
+              note(states={name: state for name, (state, _) in found.items()}, alone=sorted(late), failed=failed, unsteady=unsteady,
+                   said={name: said[-4:] for name, (state, said) in found.items() if state == "skipped"})
+              note(skip_check=skips.stdout + skips.stderr if skips.returncode else "")
+              noted = {name: state for name, state in noted_on_base().items() if name in failed}
+              fresh = {name: said for name, said in failed.items() if name not in noted}
+              base = {**noted, **(on_base(fresh) if compare and 0 < len(fresh) <= MANY else {})}
+              note(on_base=base, conditions=conditions(), noted=sorted(noted), finished=True)
+              for name, said in failed.items():
+                  print(f"::error title=Failed test::{name}: on the base {base.get(name, 'not run')}: {' | '.join(said[-3:])[-300:]}")
+              return 1 if not found or any(base.get(name) != "failed" for name in failed) else 0
+
+
+          def main():
+              command = sys.argv[1]
+              if command == "select":
+                  return select(Path(sys.argv[3]).read_text(encoding="utf-8").split("\n") if sys.argv[2:3] == ["--names"] else None)
+              with screen() if command == "test" and "-DANYPS5_VIDEO_OUT_TEST_DRIVER=x11" in OPTIONS[os.environ["LAB_PLATFORM"]] else contextlib.nullcontext():
+                  return {"source": source, "configure": configure, "build": build, "test": test}[command]()
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          LAB_PY
+          cat > "$RUNNER_TEMP/inputs.json" <<'INPUTS'
+          {"libs": false, "on_base": false, "repeat": 1, "run": true, "template": "2240a272dfdcbd19519f5cd6dc8457d7f99afcee7b5d366d48ed9b24eb4a16c8", "tests": {"linux": "^agc_driver_(depth_plane_buffer_memory|depth_.*|stencil_.*|htile.*|storage_.*alias.*)$"}}
+          INPUTS
+      - name: Note the tested tree
+        run: python "${{ runner.temp }}/lab.py" source
+      - name: Check out the submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
+      - name: Install the Linux build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev xvfb mesa-vulkan-drivers
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install the Windows compiler and the CPU Vulkan driver
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          WINLIBS: 15.2.0posix-14.0.0-ucrt-r7/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
+          WINLIBS_SHA256: cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815
+          MESA: 26.2.6/mesa3d-26.2.6-release-msvc.7z
+          MESA_SHA256: b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS"
+          echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
+          7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
+          echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/mesa.7z" "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA"
+          echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
+          7z x "$RUNNER_TEMP/mesa.7z" -o"$RUNNER_TEMP/mesa" 'x64/*' > /dev/null
+          manifest=$(find "$RUNNER_TEMP/mesa" -iname '*lvp*.json' | head -1)
+          test -n "$manifest"
+          test -f /c/Windows/System32/vulkan-1.dll
+          key='HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          pwsh -NoProfile -Command "New-Item -Path '$key' -Force | Out-Null; New-ItemProperty -Path '$key' -Name '$(cygpath -w "$manifest")' -PropertyType DWord -Value 0 -Force | Out-Null"
+          for prefix in ucrt64 mingw64; do
+            bundle="C:/Program Files/Git/$prefix/etc/ssl/certs/ca-bundle.crt"
+            if [ -f "$bundle" ]; then echo "SSL_CERT_FILE=$bundle" >> "$GITHUB_ENV"; exit 0; fi
+          done
+          exit 1
+      - uses: hendrikmuhs/ccache-action@v1.2.28
+        with:
+          key: lab-ci-${{ matrix.platform }}-${{ matrix.part }}
+          restore-keys: lab-ci-${{ matrix.platform }}
+          max-size: ${{ matrix.platform == 'asan' && '2G' || '600M' }}
+          evict-old-files: job
+          save: false
+      - name: Configure
+        run: python "${{ runner.temp }}/lab.py" configure
+      - name: Select the tests of this part
+        run: python "${{ runner.temp }}/lab.py" select
+      - name: Build
+        timeout-minutes: 270
+        run: python "${{ runner.temp }}/lab.py" build
+      - name: Test
+        timeout-minutes: 120
+        run: python "${{ runner.temp }}/lab.py" test
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lab-ci-${{ matrix.platform }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/lab-ci
+          retention-days: 14
+          if-no-files-found: ignore

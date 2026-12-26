@@ -24,6 +24,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -37,6 +38,7 @@ using DepthFastClearHarness::Surface;
 using DepthFastClearHarness::Width;
 
 constexpr std::size_t Block = 65536;
+constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 3> SliceXors{{{1u, 0x800u}, {2u, 0x400u}, {5u, 0xa00u}}};
 alignas(256) std::array<std::uint32_t, HtileBytes / 4u> Htile{};
 alignas(256) std::array<std::uint32_t, HtileBytes / 4u> ViewedHtile{};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadCode{
@@ -96,6 +98,112 @@ std::size_t Holding(std::span<const float> plane, float depth) {
     return static_cast<std::size_t>(std::count(plane.begin(), plane.end(), depth));
 }
 
+void DrawSharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool sharesStencil, bool sharesHtile) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    const auto depthPlane = [] {
+        auto* plane = static_cast<float*>(AllocateWatched(whole * sizeof(float)));
+        std::fill_n(plane, whole, 0.75f);
+        return plane;
+    };
+    const auto stencilPlane = [] {
+        auto* plane = static_cast<std::uint8_t*>(AllocateWatched(whole));
+        std::fill_n(plane, whole, std::uint8_t{1});
+        return plane;
+    };
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    auto* depth = depthPlane();
+    auto* stencil = stencilPlane();
+    Htile.fill(0xffffffffu);
+    const auto htile = sharesHtile ? address(Htile.data()) : 0u;
+    const Surface first{address(depth), address(stencil), htile, sharesHtile, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    const Surface second{sharesStencil ? address(depthPlane()) : first.depth, sharesStencil ? first.stencil : address(stencilPlane()), htile, sharesHtile, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, any.swizzle};
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto what = std::string(sharesStencil ? "stencil" : "depth") + " plane that slice " + std::to_string(slice) + " shares with a plain target" + (sharesHtile ? " and its HTILE" : "");
+    const auto draw = [&](const Surface& target, std::uint32_t value, bool writes) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = !sharesStencil, .depthWrite = !sharesStencil && writes, .depthCompare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .stencilTest = sharesStencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, options.depthCompare, 0xffu, writes ? 0xffu : 0u, value};
+        options.maxDepth = static_cast<float>(value) / 4.0f;
+        const auto passed = Draw(device, shaders, target, options, extent, pixels);
+        Require(passed == whole, std::to_string(passed) + " of " + std::to_string(whole) + " samples pass a draw that " + (writes ? "writes " : "expects ") + std::to_string(value) + " in the " + what);
+    };
+    const auto reader = Compile(device, sharesStencil ? static_cast<const void*>(stencil) : depth);
+    draw(first, 2u, true);
+    Draw(device, reader, any, {.depthTest = false});
+    draw(second, 2u, false);
+    draw(second, 3u, true);
+    draw(first, 3u, false);
+    draw(first, 4u, true);
+    Draw(device, reader, any, {.depthTest = false});
+    const bool stored = sharesStencil ? std::all_of(stencil, stencil + whole, [](std::uint8_t texel) { return texel == 4u; }) : Holding({depth, Block / sizeof(float)}, 0.5f) == Block / sizeof(float);
+    Require(stored, "memory does not hold the last draw into the " + what);
+    constexpr float filled = 0.125f;
+    if (sharesStencil) std::fill_n(stencil, whole, std::uint8_t{1});
+    else std::fill_n(depth, whole, filled);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (sharesStencil) AgcDriver::Graphics::NoteDepthMetadataFill(first.stencil, whole, 0x01010101u);
+    else AgcDriver::Graphics::NoteDepthMetadataFill(first.depth, whole * sizeof(float), std::bit_cast<std::uint32_t>(filled));
+    draw(first, 2u, true);
+    draw(second, 2u, false);
+    if (!sharesHtile) return;
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
+    draw(second, 3u, true);
+    draw(first, 3u, false);
+}
+
+void DrawPatternedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, std::uint32_t sliceXor, bool sharesHtile) {
+    constexpr VkExtent2D extent{128, 128};
+    constexpr std::size_t whole = Block / sizeof(float);
+    static const std::array<std::array<float, 4>, 3> half{{{-1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f}}};
+    alignas(256) static std::array<std::byte, extent.width * extent.height * 4u> pixels{};
+    const auto halfShaders = Compile(device, half.data());
+    const auto draw = [&](const Surface& target, float depth, bool writes, const DepthFastClearHarness::Shaders& drawn) {
+        return Draw(device, drawn, target, {.depthWrite = writes, .depthCompare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .minDepth = depth, .maxDepth = depth}, extent, pixels);
+    };
+    const auto store = [&](const float* plane) { Draw(device, Compile(device, plane), any, {.depthTest = false}); };
+    Htile.fill(0xffffffffu);
+    const auto htile = sharesHtile ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Htile.data())) : 0u;
+    auto* reference = static_cast<float*>(AllocateWatched(Block));
+    auto* shared = static_cast<float*>(AllocateWatched(Block));
+    const Surface plain{reinterpret_cast<std::uintptr_t>(shared), 0, htile, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    auto layer = plain;
+    layer.slice = slice;
+    const auto covered = draw({reinterpret_cast<std::uintptr_t>(reference), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle}, 0.5f, true, halfShaders);
+    store(reference);
+    const auto inPlain = [&](std::size_t texel) { return reference[texel] == 0.5f; };
+    const auto inLayer = [&](std::size_t texel) { return inPlain(texel ^ (sliceXor / sizeof(float))); };
+    std::uint32_t both = 0;
+    for (std::size_t texel = 0; texel < whole; ++texel) both += inPlain(texel) && inLayer(texel) ? 1u : 0u;
+    Require(both != 0u && both < covered, "the half that a draw covers does not tell the two swizzles apart");
+    const auto what = " of a plane that a plain target shares with slice " + std::to_string(slice) + (sharesHtile ? " and its HTILE" : "");
+    const auto expect = [&](const Surface& target, float depth, const char* when) {
+        const auto passed = draw(target, depth, false, halfShaders);
+        Require(passed == both, std::to_string(passed) + " samples" + what + " hold the depth drawn " + when + ", expected " + std::to_string(both));
+    };
+    draw(plain, 0.75f, true, shaders);
+    draw(layer, 0.5f, true, halfShaders);
+    expect(plain, 0.5f, "into the slice");
+    draw(plain, 0.25f, true, halfShaders);
+    expect(layer, 0.25f, "into the plain target");
+    store(shared);
+    std::size_t misplaced = 0;
+    for (std::size_t texel = 0; texel < whole; ++texel) misplaced += shared[texel] != (inPlain(texel) ? 0.25f : inLayer(texel) ? 0.5f : 0.75f) ? 1u : 0u;
+    Require(misplaced == 0u, std::to_string(misplaced) + " texels" + what + " are not where the swizzle of their last draw puts them");
+    if (!sharesHtile) return;
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
+    draw(layer, 0.5f, true, halfShaders);
+    expect(plain, 0.5f, "into the slice after an HTILE clear of both");
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
+    draw(layer, 0.25f, true, halfShaders);
+    store(shared);
+    expect(plain, 0.25f, "into the slice and stored after an HTILE clear of both");
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
+    draw(layer, 0.5f, false, shaders);
+    const auto cleared = draw(plain, 1.0f, false, shaders);
+    Require(cleared == whole, std::to_string(cleared) + " samples" + what + " hold the HTILE clear of both after a draw into the slice that wrote no depth, expected " + std::to_string(whole));
+}
+
 void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& compiled, std::uint64_t address) {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderRecompiler::ShaderStage::Vertex, &compiled.vertex, 0},
@@ -139,6 +247,49 @@ int main() {
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
         Require(Holding(plane, 0.5f) == static_cast<std::size_t>(Width) * Height, "a vertex fetch from the depth plane did not see the depth 0.5 a draw wrote into it");
+
+        for (const auto& [slice, sliceXor] : SliceXors) {
+            auto* layer = static_cast<float*>(AllocateWatched(Block));
+            const std::span<float> layerBlock(layer, Block / sizeof(float));
+            std::fill(layerBlock.begin(), layerBlock.end(), 0.25f);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto layerReader = Compile(*device, layer);
+            const Surface arrayLayer{reinterpret_cast<std::uintptr_t>(layer), 0, 0, false, VK_FORMAT_D32_SFLOAT, slice, 0, depth.swizzle};
+            const auto name = "slice " + std::to_string(slice) + " of a depth array";
+            const auto misplaced = [&](float drawn, float kept) {
+                std::size_t count = 0;
+                for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) {
+                    const bool covered = block[texel ^ (sliceXor / sizeof(float))] == 0.5f;
+                    count += layerBlock[texel] != (covered ? drawn : kept) ? 1u : 0u;
+                }
+                return count;
+            };
+            Require(Draw(*device, shaders, arrayLayer, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw into " + name + " did not cover the target");
+            Draw(*device, layerReader, depth, {.depthTest = false});
+            Require(misplaced(0.5f, 0.25f) == 0u, std::to_string(misplaced(0.5f, 0.25f)) + " texels of the depth drawn into " + name + " are not where the swizzle puts that slice");
+            for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) layerBlock[texel] = block[texel ^ (sliceXor / sizeof(float))] == 0.5f ? 0.75f : 0.0f;
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(Draw(*device, shaders, arrayLayer, {}) == Covered, "a draw at depth 0.5 failed LESS against the 0.75 written where the swizzle puts " + name);
+            const Surface plain{arrayLayer.depth, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, depth.swizzle};
+            Require(Draw(*device, shaders, arrayLayer, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the second draw into " + name + " did not cover the target");
+            Require(Draw(*device, shaders, plain, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw into a plain target at the address of " + name + " did not cover the target");
+            Draw(*device, layerReader, depth, {.depthTest = false});
+            std::size_t lost = 0;
+            for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) lost += block[texel] == 0.5f && layerBlock[texel] != 0.5f ? 1u : 0u;
+            Require(lost == 0u, std::to_string(lost) + " texels drawn into a plain target are not where its swizzle puts them after a draw into " + name + " at the same address");
+            std::fill(layerBlock.begin(), layerBlock.end(), 0.75f);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(Draw(*device, shaders, arrayLayer, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the third draw into " + name + " did not cover the target");
+            std::uint64_t untouched = 0;
+            for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) untouched += block[texel] == 0.5f && block[texel ^ (sliceXor / sizeof(float))] != 0.5f ? 1u : 0u;
+            const auto passed = Draw(*device, shaders, plain, {});
+            Require(passed == untouched, std::to_string(passed) + " samples of a plain target passed LESS after a draw into " + name + " at the same address, expected the " + std::to_string(untouched) + " whose memory that draw did not write");
+            for (const bool sharesHtile : {false, true}) {
+                DrawSharedPlane(*device, shaders, depth, slice, false, sharesHtile);
+                DrawSharedPlane(*device, shaders, depth, slice, true, sharesHtile);
+                DrawPatternedPlane(*device, shaders, depth, slice, sliceXor, sharesHtile);
+            }
+        }
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");
