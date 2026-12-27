@@ -36,6 +36,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
@@ -2547,6 +2548,89 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
         }
     }
     std::cout << "GPU timing batch completion checked, incomplete=" << incomplete << '\n';
+    return 0;
+}
+
+int gpuTimingReversedTests(const Device& device) {
+    Require(Recorder::TimestampTicks(100, 160) == 60 && Recorder::TimestampTicks(100, 100) == 0 && Recorder::TimestampTicks(160, 100) == 0 && Recorder::TimestampTicks(~0ull, 0) == 0, "a reversed timestamp pair wrapped");
+    if (!device.Timestamps()) {
+        std::cout << "skipped, queue timestamp queries unavailable\n";
+        return 77;
+    }
+    Require(Recorder::GpuTimingEnabled(), "reversed GPU timing test requires APS5_PROFILE_GPU");
+    enum class Stamps { Real, AllReversed, BatchReversed, RangeReversed };
+    static auto mode = Stamps::Real;
+    static PFN_vkGetQueryPoolResults realResults = nullptr;
+    static PFN_vkGetDeviceProcAddr realProc = nullptr;
+    const PFN_vkGetQueryPoolResults swappedResults = [](VkDevice vkDevice, VkQueryPool pool, std::uint32_t first, std::uint32_t count, std::size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags) VKAPI_CALL -> VkResult {
+        const auto result = realResults(vkDevice, pool, first, count, size, data, stride, flags);
+        if (result != VK_SUCCESS || mode == Stamps::Real) return result;
+        auto* stamps = static_cast<std::uint64_t*>(data);
+        for (std::uint32_t query = 0; query + 1 < count; query += 2) {
+            const bool batchPair = first + query == 0;
+            const bool reversed = mode == Stamps::AllReversed || (mode == Stamps::BatchReversed) == batchPair;
+            const std::uint64_t low = batchPair ? 10'000'000 : 12'000'000;
+            const std::uint64_t high = batchPair ? 20'000'000 : 16'000'000;
+            stamps[query] = reversed ? high : low;
+            stamps[query + 1] = reversed ? low : high;
+        }
+        return result;
+    };
+    static PFN_vkGetQueryPoolResults swapped = nullptr;
+    swapped = swappedResults;
+    const auto& base = device.GetContext();
+    realProc = base.deviceProc;
+    realResults = base.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+    Context context = base;
+    context.deviceProc = [](VkDevice vkDevice, const char* name) VKAPI_CALL -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkGetQueryPoolResults") == 0) return reinterpret_cast<PFN_vkVoidFunction>(swapped);
+        return realProc(vkDevice, name);
+    };
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto period = static_cast<double>(base.limits.timestampPeriod);
+    const auto matches = [](double value, double expected) { return std::abs(value - expected) < 1e-6; };
+    for (const auto stamps : {Stamps::Real, Stamps::AllReversed, Stamps::BatchReversed, Stamps::RangeReversed, Stamps::Real}) {
+        mode = stamps;
+        const auto before = AgcDriver::PerformanceCounters::GpuNanoseconds();
+        const auto totalsBefore = Recorder::GpuTimingTotalsForTest();
+        const auto range = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+        Require(range != Recorder::NoTiming, "the GPU timing range was not allocated");
+        recorder.EndGpuTiming(range);
+        const auto serial = recorder.Submissions() + 1;
+        recorder.Submit();
+        recorder.Sync();
+        const auto added = AgcDriver::PerformanceCounters::GpuNanoseconds() - before;
+        const auto totals = Recorder::GpuTimingTotalsForTest();
+        const auto copyMs = totals.copyMs - totalsBefore.copyMs;
+        const auto classMs = totals.classMs - totalsBefore.classMs;
+        const auto coveredMs = totals.coveredMs - totalsBefore.coveredMs;
+        const auto batchMs = totals.batchMs - totalsBefore.batchMs;
+        std::size_t missing = 0;
+        const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
+        Require(missing == 0 && batches.size() == 1, "the timed batch has no completion record");
+        const auto& batch = batches.front();
+        Require(totals.copies == totalsBefore.copies + 1, "a timed copy range was not counted once");
+        if (stamps == Stamps::Real) {
+            Require(added < 1'000'000'000ull, "an ordered batch added a wrapped GPU time");
+            Require(batch.gpuStartNs > 0 && batch.gpuEndNs >= batch.gpuStartNs, "an ordered batch lost its GPU timings");
+            continue;
+        }
+        const bool batchReversed = stamps != Stamps::RangeReversed;
+        const auto expectedCopy = stamps == Stamps::BatchReversed ? 4.0 * period : 0.0;
+        const auto expectedBatch = batchReversed ? 0.0 : 10.0 * period;
+        Require(matches(copyMs, expectedCopy) && matches(classMs, expectedCopy), "a copy range with " + std::string(expectedCopy == 0.0 ? "reversed" : "ordered") + " stamps added " + std::to_string(copyMs) + " ms to its class and " + std::to_string(classMs) + " ms to the class sum");
+        Require(matches(batchMs, expectedBatch), "the batch span added " + std::to_string(batchMs) + " ms, expected " + std::to_string(expectedBatch));
+        Require(matches(coveredMs, 0.0), "a batch without an ordered range inside an ordered span added " + std::to_string(coveredMs) + " ms of covered time");
+        if (batchReversed) {
+            Require(added == 0, "a reversed batch added GPU time");
+            Require(batch.gpuStartNs == 0 && batch.gpuEndNs == 0, "a reversed batch published GPU timings");
+        } else {
+            Require(added == static_cast<std::uint64_t>(10'000'000.0 * period), "an ordered batch with a reversed range lost its GPU time");
+        }
+    }
+    std::cout << "reversed GPU timestamps checked\n";
     return 0;
 }
 
@@ -17898,6 +17982,15 @@ public:
         return continued;
     }
 
+    bool DrawWith(Recorder& recorder, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, access);
+        if (!start.continued) begin(start.commands);
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(start.commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access, std::move(afterPass));
+        return start.continued;
+    }
+
     auto DrawSecondary(Recorder& recorder) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{}, true);
         if (!start.continued) begin(start.commands, true);
@@ -18540,6 +18633,61 @@ void discardedSampleTests(const Device& device) {
     Require(Recorder::SampleDumpCounts().capacityFolds == capacityFolds + 1, "a discarded batch at the fold capacity did not fold");
     restoredTotal("a discarded batch that folded earlier samples at capacity", beforeCapacity, shortOfCapacity);
     std::cout << "Recorder discarded sample tests passed\n";
+}
+
+void deferPastPassTests(const Device& device) {
+    auto context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context);
+    CoverPass cover(context);
+    constexpr std::uint64_t Base = 0x7d0000000000ull;
+    const std::pair<std::uint64_t, std::uint64_t> read{Base, Base + 256};
+    const std::pair<std::uint64_t, std::uint64_t> deferred{Base + 4096, Base + 4352};
+    const std::pair<std::uint64_t, std::uint64_t> unrelated{Base + 8192, Base + 8448};
+    const PassAccess reading{std::span(&read, 1), {}, {}, {}, false, false};
+    const PassAccess readingDeferred{std::span(&deferred, 1), {}, {}, {}, false, false};
+    const PassAccess unknownReads{{}, {}, {}, {}, true, false};
+    int ran = 0;
+    const auto count = [&](Recorder& after) {
+        Require(!after.RenderPassOpen(), "deferred work ran inside the pass it was deferred past");
+        ++ran;
+    };
+    Require(!recorder.DeferPastPass(deferred, count), "work was deferred past a pass while none was open");
+    Require(!cover.DrawWith(recorder, reading), "the first draw of a batch continued a pass");
+    Require(!recorder.DeferPastPass(read, count), "a write over a range the open pass reads was deferred past it");
+    Require(recorder.DeferPastPass(deferred, count), "a write the open pass does not touch was not deferred past it");
+    Require(cover.DrawWith(recorder, reading), "a draw that does not touch the deferred write did not continue the pass");
+    Require(ran == 0, "deferred work ran while its pass was open");
+    Require(!cover.DrawWith(recorder, readingDeferred), "a draw reading the deferred write continued the pass it was deferred past");
+    Require(ran == 1, "the deferred write did not run before the draw that reads it");
+    Require(recorder.DeferPastPass(unrelated, count), "a write the new pass does not touch was not deferred past it");
+    recorder.Commands();
+    Require(ran == 2, "deferred work did not run when a command closed its pass");
+    Require(!cover.DrawWith(recorder, unknownReads), "a draw after a command continued a pass");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass that reads unknown memory");
+    Require(cover.DrawWith(recorder, reading), "a draw reading known memory did not continue a pass that reads unknown memory");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass that reads unknown memory");
+    recorder.Commands();
+    Require(ran == 2, "work that was not deferred ran");
+    Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
+    for (std::size_t index = 0; index < Recorder::MaxDeferredPastPass; ++index) {
+        const std::uint64_t begin = Base + 0x10000 + (Recorder::MaxDeferredPastPass - index) * 32;
+        Require(recorder.DeferPastPass({begin, begin + 16}, count), "a write below the per-pass limit was not deferred past the pass");
+    }
+    Require(!recorder.DeferPastPass(unrelated, count), "a write beyond the per-pass limit was deferred past the pass");
+    Require(ran == 2, "deferred work ran while its pass was open");
+    recorder.Commands();
+    Require(ran == 2 + static_cast<int>(Recorder::MaxDeferredPastPass), "the writes deferred up to the per-pass limit did not all run when a command closed their pass");
+    Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
+    Require(recorder.DeferPastPass(unrelated, count), "a write was not deferred past a new pass after the previous pass reached the per-pass limit");
+    recorder.Submit();
+    Require(ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "deferred work did not run when its batch was submitted");
+    int finished = 0;
+    Require(!cover.DrawWith(recorder, reading, [&](CommandState&) { ++finished; }), "the first draw of a batch continued a pass");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass with a finalizer");
+    recorder.Submit();
+    Require(finished == 1 && ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "work that was not deferred ran, or the pass finalizer did not run once");
+    recorder.Sync();
 }
 
 void discardActionTests(const Device& device) {
@@ -24580,11 +24728,21 @@ int main(int argc, char** argv) {
         Device& device = *created;
         if (drawIndexFlush) return drawIndexFlushTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--multisample-use-collect-only") return multisampleUseCollectTests(device) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--defer-past-pass-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            deferPastPassTests(device);
+            std::cout << "Defer past pass tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-lifetime-only") return RunHostImportLifetimeTests(device.GetContext());
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-mutation-race-only") return RunHostImportMutationRaceTests(device.GetContext());
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-reversed-only") return gpuTimingReversedTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
