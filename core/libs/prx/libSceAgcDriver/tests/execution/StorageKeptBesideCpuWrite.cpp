@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -20,12 +22,29 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+namespace DriverDetail {
+
+struct DriverTestAccess {
+    static void UseDevice(std::shared_ptr<VulkanDevice> device) { Driver::Get().device = std::move(device); }
+};
+
+}
+
+}
 
 namespace {
 
@@ -41,7 +60,7 @@ constexpr std::size_t TexelBytes = 8;
 constexpr std::uint32_t GroupTexels = 8;
 constexpr std::size_t RowBytes = Width * TexelBytes;
 constexpr std::size_t BlockBytes = 0x10000;
-constexpr std::size_t SurfaceBytes = 2 * BlockBytes;
+constexpr std::size_t SurfaceBytes = 32 * BlockBytes;
 constexpr std::uint32_t SmallHeight = 8;
 constexpr std::uint32_t OverhangingHeight = 136;
 constexpr std::size_t BesideOffset = 0x8000;
@@ -246,6 +265,25 @@ void StoreLate(std::uint64_t address, std::size_t bytes) {
     std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, LateBytes);
 }
 
+bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
+    GuestSurface probe;
+    const Surface image{"probe", 128, 128, TileRenderX64KiB};
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    const auto address = reinterpret_cast<std::uint64_t>(probe.Data());
+    Dispatch(probe.Data(), image);
+    const bool watched = AgcDriver::Graphics::ExistingHostImportFor(context, address, bytes) != nullptr && AgcDriver::GuestMemory::Watched(address, bytes);
+    Read(probe.Data(), bytes);
+    return watched;
+}
+
+bool WatchImports(const AgcDriver::Graphics::Context& context) {
+    if (context.hostImportAlignment == 0 || !AgcDriver::GuestMemory::WriteWatched()) return false;
+    if (ImportStaysWatched(context)) return true;
+    if (context.driverId != VK_DRIVER_ID_MESA_LLVMPIPE) return false;
+    AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+    return ImportStaysWatched(context);
+}
+
 enum class NextUse { CpuRead, Dispatch };
 
 bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool requireWatch, std::optional<std::size_t> late = {}) {
@@ -290,11 +328,21 @@ int main(int argc, char** argv) {
 #else
         setenv("APS5_NO_IDLE_STORE", "1", 1);
 #endif
+        const std::string_view mode = argc > 1 ? argv[1] : "";
+        const bool watchedImports = mode == "--watched-imports";
         {
-            const auto device = OpenVulkanTestDevice();
+            std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if (watchedImports) {
+                AgcDriver::DriverDetail::DriverTestAccess::UseDevice(device);
+                if (!WatchImports(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) {
+                    AgcDriverShutdown_nid_postfix();
+                    std::puts("skipped, the driver compares host imports on this device instead of watching them, so no page was split");
+                    return VulkanTestSkipped;
+                }
+            }
         }
-        const bool requireWatch = argc > 1 && std::string_view(argv[1]) == "--require-write-watch";
+        const bool requireWatch = watchedImports || mode == "--require-write-watch";
         if (requireWatch && !AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("skipped, the device lacks a write watch for guest memory");
             return VulkanTestSkipped;
@@ -305,14 +353,16 @@ int main(int argc, char** argv) {
         }};
         bool passed = true;
         for (const auto& image : images) {
+            if (watchedImports) break;
             passed = ResultsSurvive(image, Beside::Written, "written beside", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::NeighbourDispatched, "neighbour written and dispatched", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             passed = CpuBytesSurviveOverImage(image) && passed;
         }
-        constexpr std::array<Surface, 2> surfaces{{
+        constexpr std::array<Surface, 3> surfaces{{
             {"a linear image of two blocks", 256, 64, TileLinear},
             {"a tiled image of two blocks", 128, 128, TileRenderX64KiB},
+            {"a tiled image of 32 blocks", 512, 512, TileRenderX64KiB},
         }};
         for (const auto& surface : surfaces) {
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "read by the CPU", requireWatch) && passed;
