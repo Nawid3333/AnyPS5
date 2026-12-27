@@ -196,13 +196,21 @@ void ScanPackets(const Submission& submission, TAction&& action) {
 
 namespace {
 
-bool flippedLater(const std::deque<Submission>& pending, const std::pair<std::uint32_t, std::uint32_t>& target) {
-    return std::ranges::any_of(pending, [&](const Submission& later) {
-        return std::ranges::any_of(later.flipHandles, [&](const auto& flip) {
-            const auto* words = later.commands.data() + flip.first;
-            return flip.second == target.first && (words[0] != FlipPacketHeader || words[2] == target.second);
-        });
+bool flipsFrom(const Submission& submission, std::size_t first, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    return std::ranges::any_of(submission.flipHandles, [&](const auto& flip) {
+        const auto* words = submission.commands.data() + flip.first;
+        return flip.first >= first && flip.second == target.first && (words[0] != FlipPacketHeader || words[2] == target.second);
     });
+}
+
+bool flippedLater(const std::deque<Submission>& pending, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    return std::ranges::any_of(pending, [&](const Submission& later) { return flipsFrom(later, 0, target); });
+}
+
+std::shared_ptr<IRenderingWait> waitBeforeFlip(const Submission& submission, std::size_t first, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    const auto flip = std::ranges::find_if(submission.flipHandles, [&](const auto& entry) { return entry.second == target.first; });
+    const auto wait = submission.waitsBeforeFlips.find(target);
+    return flip != submission.flipHandles.end() && flip->first >= first && wait != submission.waitsBeforeFlips.end() ? wait->second : nullptr;
 }
 
 }
@@ -493,12 +501,28 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
             if (packet[0] == FlipPacketHeader || (EopRelease(std::span(expanded.commands).subspan(cursor)) && eopFlips.contains(packet[7]))) return keepCopy("it holds a flip now");
             if (packet[0] != RenderingWaitPacketHeader) continue;
             const std::pair<std::uint32_t, std::uint32_t> target{packet[1], packet[2]};
-            const auto prepared = segment.waits != nullptr ? segment.waits->find(target) : Submission::PreparedWaits::const_iterator{};
-            if (segment.waits == nullptr || prepared == segment.waits->end()) {
-                renderingWaitTargets.insert(target);
-                return keepCopy("it holds a rendering wait on a buffer that none waited for before");
+            if (segment.waits != nullptr) {
+                if (const auto prepared = segment.waits->find(target); prepared != segment.waits->end()) {
+                    expanded.renderingWaits.emplace(cursor, prepared->second);
+                    continue;
+                }
             }
-            expanded.renderingWaits.emplace(cursor, prepared->second);
+            renderingWaitTargets.insert(target);
+            const auto output = outputs.find(target.first);
+            if (output == outputs.end()) return keepCopy("its new rendering wait names an unregistered video output");
+            const auto& pending = workers.at(submission.queue).pending;
+            const auto later = std::ranges::find_if(pending, [&](const Submission& entry) { return flipsFrom(entry, 0, target); });
+            if (const bool own = flipsFrom(submission, end, target); own || later != pending.end()) {
+                auto wait = own ? waitBeforeFlip(submission, end, target) : waitBeforeFlip(*later, 0, target);
+                if (wait == nullptr) return keepCopy("its new rendering wait names a buffer a later flip shows");
+                expanded.renderingWaits.emplace(cursor, std::move(wait));
+                continue;
+            }
+            try {
+                expanded.renderingWaits.emplace(cursor, output->second->CaptureRenderingWait(target.second));
+            } catch (const std::exception& error) {
+                return keepCopy(error.what());
+            }
         }
     }
     if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_changed");
@@ -935,6 +959,12 @@ void Driver::reserveOutputs(Submission& submission, const std::map<std::uint32_t
             const auto output = outputs.find(words[1]);
             require(output != outputs.end(), "flip references an unregistered video output");
             const FlipInfo info{words[1], std::bit_cast<std::int32_t>(words[2]), words[3], std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(words[4]) | (static_cast<std::uint64_t>(words[5]) << 32u))};
+            if (info.index >= 0 && std::ranges::none_of(submission.flipHandles, [&](const auto& entry) { return entry.second == info.handle; })) {
+                try {
+                    submission.waitsBeforeFlips.emplace(std::pair{words[1], words[2]}, output->second->CaptureRenderingWait(words[2]));
+                } catch (const std::exception&) {
+                }
+            }
             auto request = output->second->Reserve(info);
             require(request != nullptr, "video output returned a null flip reservation");
             submission.flips.emplace(cursor, std::move(request));

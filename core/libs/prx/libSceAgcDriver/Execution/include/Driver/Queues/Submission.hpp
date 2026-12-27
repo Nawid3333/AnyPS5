@@ -119,6 +119,7 @@ struct Submission {
     bool rootCopiedUnderWrite = false;
     bool rootUnread = false;
     PreparedWaits rootWaits;
+    PreparedWaits waitsBeforeFlips;
 };
 
 struct QueueWorker {
