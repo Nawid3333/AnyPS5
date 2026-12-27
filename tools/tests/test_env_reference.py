@@ -273,6 +273,19 @@ class ComputedEnvironmentTests(unittest.TestCase):
 
 
 class EnvReferenceTests(unittest.TestCase):
+    def test_adjacent_narrow_literals_form_a_direct_getenv_name(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        source.write_text('auto first = std::getenv("APS5_" "X");\n'
+                          'auto second = std::getenv("APS5_" /* joined */\n'
+                          '    "Y");\n'
+                          'auto dynamic = std::getenv("APS5_" ENV_SUFFIX);\n'
+                          '// auto ignored = std::getenv("APS5_COMMENT");\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(set(found), {"APS5_X", "APS5_Y"})
+        self.assertEqual(found["APS5_X"][0][1], 1)
+        self.assertEqual(found["APS5_Y"][0][1], 2)
+
     def test_python_comments_do_not_create_reads(self):
         root = self.fixture()
         (root / "core" / "Sample.cpp").unlink()
@@ -820,6 +833,17 @@ class EnvReferenceTests(unittest.TestCase):
                 ":".join(map(str, found["APS5_TRACE_GPU"][0][:2])), doc),
             "error: APS5_GONE has a row in %s but the code no longer reads it" % doc,
         ])
+
+    def test_check_ignores_environment_rows_inside_markdown_fences(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "APS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "ENVIRONMENT.md"
+            doc.write_text("~~~markdown\n| `APS5_A` | string |\n~~~~\n| `APS5_B` | string |\n", encoding="utf-8")
+            out = io.StringIO()
+            self.assertEqual(env_reference.check(found, doc, BOTH, out), 1)
+            self.assertIn("APS5_A is read at core/A.cpp:1 but has no row", out.getvalue())
+            self.assertIn("1 name(s) undocumented, 0 stale", out.getvalue())
+            self.assertNotIn("APS5_B is read", out.getvalue())
 
     def test_a_name_followed_by_a_line_break_is_not_a_row(self):
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
