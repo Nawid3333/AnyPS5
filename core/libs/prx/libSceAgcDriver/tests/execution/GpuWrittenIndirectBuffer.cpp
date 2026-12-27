@@ -39,7 +39,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::array<std::uint32_t, 12> Code{0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0x7e080208u, 0x7e0a0280u, 0xe0781000u, 0x80000005u, 0xe0701010u, 0x80000405u, 0xbf8c3f70u, 0xbf810000u};
 constexpr std::size_t CommandsOffset = 4096;
-constexpr std::size_t CommandWords = 64;
+constexpr std::uint32_t CommandWords = 64;
 constexpr std::size_t MarkerOffset = 8192;
 constexpr std::size_t LabelOffset = 8196;
 constexpr std::size_t GateOffset = 8200;
