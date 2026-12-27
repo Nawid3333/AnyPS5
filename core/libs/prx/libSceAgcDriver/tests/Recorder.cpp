@@ -5790,7 +5790,7 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
         return;
     }
     constexpr std::uint32_t side = 64;
-    constexpr std::size_t bytes = 0x20000;
+    constexpr std::size_t bytes = 0x100000;
     void* block = AllocateWatched(bytes, 65536);
     Require(block != nullptr, "cannot allocate the SurfaceKey test block");
     std::memset(block, 0x33, bytes);
@@ -5864,6 +5864,42 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
         return image;
     };
     Require(StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnB)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnC)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnD)) == TableVramMiss::Pitch, "StorageViewMiss accepted mismatched 2-mip GCN pitch or layout flags");
+    auto tiledChainDesc = makeDesc(3u, 0u, 0u, false, false);
+    tiledChainDesc.baseAddress = address + 0x20000u;
+    tiledChainDesc.width = 256u;
+    tiledChainDesc.height = 256u;
+    tiledChainDesc.tileMode = TextureTileMode::kR64KBX;
+    auto tiledShortDesc = tiledChainDesc;
+    tiledShortDesc.mipCount = 2u;
+    const auto tiledChain = CachedStorageSurface(context, tiledChainDesc);
+    Require(tiledChain->GuestBytes() <= bytes - 0x20000u && DescribeSurface(tiledChainDesc).mips[0].tiledOffset != DescribeSurface(tiledShortDesc).mips[0].tiledOffset, "the tiled chain fixture does not move level 0 when a level is added");
+    Require(!Texture::CanCopyFrom(*tiledChain, tiledShortDesc), "a tiled texture of two levels was viewed through a three-level chain whose level 0 lies elsewhere");
+    Require(StorageViewMiss(makeTableImage(tiledChainDesc), makeTableImage(tiledShortDesc)) == TableVramMiss::Levels, "StorageViewMiss accepted a tiled texture of two levels in a three-level chain");
+    const auto linearChainDesc = makeDesc(2u, 0u, 0u, false, false);
+    const auto linearChain = CachedStorageSurface(context, linearChainDesc);
+    Require(DescribeSurface(linearChainDesc).mips[0].tiledOffset != 0u && !Texture::CanCopyFrom(*linearChain, defaultPitch) && StorageViewMiss(makeTableImage(linearChainDesc), makeTableImage(defaultPitch)) == TableVramMiss::Levels, "a linear texture of one level was viewed through a two-level chain whose level 0 lies elsewhere");
+    const auto gcnChainDesc = makeDesc(2u, 0u, 64u, false, false);
+    const auto gcnShortDesc = makeDesc(1u, 0u, 64u, false, false);
+    const auto gcnChain = CachedStorageSurface(context, gcnChainDesc);
+    Require(Texture::CanCopyFrom(*gcnChain, gcnShortDesc) && StorageViewMiss(makeTableImage(gcnChainDesc), makeTableImage(gcnShortDesc)) == TableVramMiss::Fits, "a PS4 texture of one level lost the view of a two-level chain that keeps level 0 in place");
+    const auto servesFirstLevel = [&](std::uint32_t height, std::uint32_t layers) {
+        auto chainDesc = makeDesc(2u, 0u, 64u, true, false);
+        chainDesc.height = height;
+        if (layers > 1u) {
+            chainDesc.dimension = TextureDimension::k2DArray;
+            chainDesc.depthOrLastArray = layers - 1u;
+        }
+        auto firstLevel = chainDesc;
+        firstLevel.mipCount = 1u;
+        const auto chain = CachedStorageSurface(context, chainDesc);
+        const bool copied = Texture::CanCopyFrom(*chain, firstLevel);
+        Require((StorageViewMiss(makeTableImage(chainDesc), makeTableImage(firstLevel)) == TableVramMiss::Fits) == copied, "StorageViewMiss and CanCopyFrom disagree about the first level of a PS4 chain");
+        return copied;
+    };
+    constexpr std::uint32_t PaddedHeight = 40;
+    Require(servesFirstLevel(PaddedHeight, 1u), "a PS4 texture of one level lost the view of a chain that only pads the rows below level 0");
+    Require(servesFirstLevel(side, 2u), "a PS4 array of one level lost the view of a chain that keeps the layers of level 0 in place");
+    Require(!servesFirstLevel(PaddedHeight, 2u), "a PS4 array of one level was viewed through a chain whose padded rows move its second layer");
     ColorTarget singleTarget{};
     singleTarget.address = address;
     singleTarget.extent = {side, side};
@@ -9353,6 +9389,55 @@ void drawSnapshotUploadTests(const Device& device, Recorder& recorder) {
         snapshotRecorder.Sync();
     }
     recorder.Activate();
+}
+
+void dispatchArgumentsRingTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
+    recorder.Sync();
+    const auto initialKept = recorder.OpenKeptBytes();
+    const auto initialCounts = Recorder::DispatchArgumentCounts();
+    const auto first = recorder.DispatchArguments(12);
+    Require(first.buffer != nullptr && first.offset == 0, "a dispatch argument slice did not start its ring at offset 0");
+    Require(first.buffer->DeviceAddress() != 0 && first.address == first.buffer->DeviceAddress() + first.offset, "a dispatch argument slice address is not its ring's device address plus its offset");
+    Require(first.buffer->Mapped() == (std::getenv("APS5_GPU_CHECKPOINTS") != nullptr), "a dispatch argument ring is not device-local without checkpoints or host-visible with them");
+    const auto afterFirst = recorder.OpenKeptBytes();
+    Require(afterFirst == initialKept + first.buffer->Size(), "the dispatch argument ring was not charged to the batch once when opened");
+    const auto second = recorder.DispatchArguments(24);
+    Require(second.buffer == first.buffer, "two dispatch argument slices of one batch did not share a ring chunk");
+    Require(second.offset >= first.offset + 12 && second.offset % alignment == 0 && second.offset - (first.offset + 12) < alignment, "dispatch argument slices overlap or are not aligned");
+    Require(second.address == second.buffer->DeviceAddress() + second.offset, "a second dispatch argument slice has the wrong address");
+    Require(recorder.OpenKeptBytes() == afterFirst, "a slice inside the batch's dispatch argument ring allocated another buffer");
+    Require(Recorder::DispatchArgumentCounts().chunks - initialCounts.chunks == 1 && Recorder::DispatchArgumentCounts().slices - initialCounts.slices == 2, "two slices of one chunk did not count as two slices of one chunk");
+    const auto chunk = first.buffer;
+    VkDeviceSize end = second.offset + 24;
+    std::size_t slices = 2;
+    Recorder::DispatchArgumentSlice grown;
+    for (;;) {
+        auto slice = recorder.DispatchArguments(12);
+        if (slice.buffer != chunk) {
+            grown = std::move(slice);
+            break;
+        }
+        Require(slice.offset >= end && slice.offset - end < alignment && slice.offset % alignment == 0, "dispatch argument slices overlap or are not aligned");
+        Require(slice.address == slice.buffer->DeviceAddress() + slice.offset, "a dispatch argument slice address does not follow its offset");
+        end = slice.offset + 12;
+        ++slices;
+        Require(slices <= chunk->Size(), "the dispatch argument ring did not open a new chunk when full");
+    }
+    Require(grown.offset == 0, "a full dispatch argument ring did not restart at offset 0 in a new chunk");
+    Require(grown.buffer != chunk && grown.buffer->Size() == Recorder::DispatchArgumentChunk, "a full dispatch argument ring did not open a chunk of the configured size");
+    Require(grown.address == grown.buffer->DeviceAddress(), "a new dispatch argument chunk has the wrong first slice address");
+    Require(recorder.OpenKeptBytes() == afterFirst + grown.buffer->Size(), "the new dispatch argument chunk was not charged once to the batch");
+    Require(Recorder::DispatchArgumentCounts().chunks - initialCounts.chunks == 2 && Recorder::DispatchArgumentCounts().slices - initialCounts.slices == slices + 1, "a grown ring chunk did not count every slice exactly once");
+    recorder.Sync();
+    Require(recorder.OpenKeptBytes() == 0, "a finished batch still charged dispatch argument ring bytes");
+    const auto next = recorder.DispatchArguments(24);
+    Require(next.buffer != nullptr && next.offset == 0, "a new batch did not start its dispatch argument ring at offset 0");
+    Require(recorder.OpenKeptBytes() == next.buffer->Size(), "a new batch did not start with one dispatch argument chunk");
+    Require(Recorder::DispatchArgumentCounts().chunks - initialCounts.chunks == 3 && Recorder::DispatchArgumentCounts().slices - initialCounts.slices == slices + 2, "the next batch did not count one more chunk and slice");
+    recorder.Sync();
+    std::cout << "dispatch argument ring tests passed (" << slices << " slices per chunk, alignment " << alignment << " bytes)\n";
 }
 
 void vertexWindowSeriesTests(const Device& device, Recorder& recorder) {
@@ -24969,6 +25054,10 @@ int main(int argc, char** argv) {
             std::cout << "Texture upload scratch reuse tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--dispatch-arguments-only") {
+            dispatchArgumentsRingTests(device, recorder);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--sampled-storage-base-level-usage-only") {
             sampledStorageBaseLevelUsageTests(device, recorder);
             return 0;
@@ -25657,6 +25746,7 @@ int main(int argc, char** argv) {
         imageMemoTests(device, recorder);
         minLodTests(device, recorder);
         uploadScratchReuseTests(device, recorder);
+        dispatchArgumentsRingTests(device, recorder);
         firstLayerViewTests(device, recorder);
         sampledStorageBaseLevelUsageTests(device, recorder);
         singleCubeTests(device, recorder);
