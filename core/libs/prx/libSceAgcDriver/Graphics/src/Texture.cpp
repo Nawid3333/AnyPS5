@@ -8912,6 +8912,11 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
 
 void StorageTexture::WriteBack() {
     storeTrappedOverlaps("explicit");
+    struct Exempt {
+        const StorageTexture* previous;
+        ~Exempt() { Refreshing::Set(previous); }
+    } exempt{Refreshing::Get()};
+    Refreshing::Set(this);
     const auto previous = std::exchange(flushReason, "explicit");
     writeBack(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     flushReason = previous;
