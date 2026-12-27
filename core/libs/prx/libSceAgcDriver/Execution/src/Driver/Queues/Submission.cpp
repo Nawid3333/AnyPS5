@@ -203,8 +203,9 @@ bool flipsFrom(const Submission& submission, std::size_t first, const std::pair<
     });
 }
 
-bool flippedLater(const std::deque<Submission>& pending, const std::pair<std::uint32_t, std::uint32_t>& target) {
-    return std::ranges::any_of(pending, [&](const Submission& later) { return flipsFrom(later, 0, target); });
+const Submission* laterFlipOf(const std::deque<Submission>& pending, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    const auto later = std::ranges::find_if(pending, [&](const Submission& entry) { return flipsFrom(entry, 0, target); });
+    return later == pending.end() ? nullptr : &*later;
 }
 
 std::shared_ptr<IRenderingWait> waitBeforeFlip(const Submission& submission, std::size_t first, const std::pair<std::uint32_t, std::uint32_t>& target) {
@@ -510,10 +511,9 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
             renderingWaitTargets.insert(target);
             const auto output = outputs.find(target.first);
             if (output == outputs.end()) return keepCopy("its new rendering wait names an unregistered video output");
-            const auto& pending = workers.at(submission.queue).pending;
-            const auto later = std::ranges::find_if(pending, [&](const Submission& entry) { return flipsFrom(entry, 0, target); });
-            if (const bool own = flipsFrom(submission, end, target); own || later != pending.end()) {
-                auto wait = own ? waitBeforeFlip(submission, end, target) : waitBeforeFlip(*later, 0, target);
+            const bool own = flipsFrom(submission, end, target);
+            if (const auto* const later = own ? &submission : laterFlipOf(workers.at(submission.queue).pending, target); later != nullptr) {
+                auto wait = waitBeforeFlip(*later, own ? end : 0, target);
                 if (wait == nullptr) return keepCopy("its new rendering wait names a buffer a later flip shows");
                 expanded.renderingWaits.emplace(cursor, std::move(wait));
                 continue;
@@ -913,7 +913,12 @@ void Driver::reserveOutputs(Submission& submission, const std::map<std::uint32_t
         if (closedSince(target.first)) return std::make_shared<ClosedOutputWait>();
         if (atSubmit != nullptr) {
             if (const auto prepared = atSubmit->find(target); prepared != atSubmit->end()) return prepared->second;
-            require(!flippedLater(workers.at(submission.queue).pending, target), "a rendering wait first read after its submission names a buffer a later submission flips");
+        }
+        if (submittedTo == nullptr) {
+            if (const auto* const later = laterFlipOf(workers.at(submission.queue).pending, target); later != nullptr) {
+                if (auto wait = waitBeforeFlip(*later, 0, target); wait != nullptr) return wait;
+                require(atSubmit == nullptr, "a rendering wait first read after its submission names a buffer a later submission flips");
+            }
         }
         const auto output = outputs.find(target.first);
         require(output != outputs.end(), "rendering wait references an unregistered video output");
@@ -1066,8 +1071,10 @@ bool Driver::prepareRootWaits(Submission& submission, const Submission& current)
         const std::pair<std::uint32_t, std::uint32_t> target{words[1], words[2]};
         const auto output = outputs.find(target.first);
         if (output == outputs.end() || submission.rootWaits.contains(target)) return true;
-        ordered = !flippedLater(workers.at(submission.queue).pending, target);
-        if (ordered) submission.rootWaits.emplace(target, output->second->CaptureRenderingWait(target.second));
+        const auto* const later = laterFlipOf(workers.at(submission.queue).pending, target);
+        auto wait = later != nullptr ? waitBeforeFlip(*later, 0, target) : output->second->CaptureRenderingWait(target.second);
+        ordered = wait != nullptr;
+        if (ordered) submission.rootWaits.emplace(target, std::move(wait));
         else renderingWaitTargets.insert(target);
         return ordered;
     });

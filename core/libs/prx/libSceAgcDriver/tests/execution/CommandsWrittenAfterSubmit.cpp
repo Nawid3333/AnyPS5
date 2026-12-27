@@ -491,9 +491,9 @@ struct WaitCase {
     std::vector<std::uint64_t> expected;
 };
 
-void SubmitRenderingWait(StoreProgram& program, const GuestBlock& memory, const WaitCase& test) {
+void SubmitRenderingWait(StoreProgram& program, const GuestBlock& memory, const WaitCase& test, const Words& eopFlip = {}) {
     const std::array<std::uint32_t, 4> wait{AgcDriver::RenderingWaitPacketHeader, OutputHandle, test.buffer, 0u};
-    const Words flip{AgcDriver::FlipPacketHeader, OutputHandle, test.buffer, 1u, 0u, 0u};
+    const Words flip = eopFlip.empty() ? Words{AgcDriver::FlipPacketHeader, OutputHandle, test.buffer, 1u, 0u, 0u} : eopFlip;
     std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
     Words gate;
     Append(gate, 0x59, {0u});
@@ -518,14 +518,14 @@ void SubmitRenderingWait(StoreProgram& program, const GuestBlock& memory, const 
     SubmitStoreThenRelease(program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
 }
 
-void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const WaitCase& test) {
+void RunSubmittedWait(const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const WaitCase& test, const std::function<void()>& submit) {
     const auto name = std::string(test.name);
     {
         std::lock_guard lock(output->tickets->mutex);
         output->tickets->waited.clear();
         output->tickets->timedOut = 0;
     }
-    SubmitRenderingWait(program, memory, test);
+    submit();
     const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
     AgcDriverWaitIdle_nid_postfix();
     std::lock_guard lock(output->tickets->mutex);
@@ -533,6 +533,28 @@ void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std
     if (seen != After) throw std::runtime_error(name + ": the commands behind the wait did not run");
     if (output->tickets->waited != test.expected) throw std::runtime_error(name + ": " + std::to_string(output->tickets->waited.size()) + " waits ran, the last for flip " + (output->tickets->waited.empty() ? "none" : std::to_string(output->tickets->waited.back())));
     std::printf("%s: correct\n", name.c_str());
+}
+
+void RunRenderingWait(StoreProgram& program, const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const WaitCase& test) {
+    RunSubmittedWait(memory, output, test, [&] { SubmitRenderingWait(program, memory, test); });
+}
+
+void RunWaitBehindRewind(const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output) {
+    const WaitCase test{"a rendering wait behind a REWIND for a buffer a later submission flips", 4, true, true, true, {0}};
+    RunSubmittedWait(memory, output, test, [&] {
+        std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+        Words root;
+        Append(root, 0x59, {0u});
+        root.insert(root.end(), {AgcDriver::RenderingWaitPacketHeader, OutputHandle, test.buffer, 0u});
+        const auto after = WriteWord(memory.At(LabelOffset), After);
+        root.insert(root.end(), after.begin(), after.end());
+        const Words flip{AgcDriver::FlipPacketHeader, OutputHandle, test.buffer, 1u, 0u, 0u};
+        memory.Put(RootOffset, root);
+        memory.Put(GraphicsOffset, flip);
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        SubmitGraphics(memory.Dwords(GraphicsOffset), flip.size());
+        std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
+    });
 }
 
 std::string FailureOf(const std::function<void()>& call) {
@@ -661,9 +683,10 @@ int RunUnorderedWait(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
     static StoreProgram program;
-    const std::string name = "an unread wait for a buffer a later submission flips";
+    const std::string name = "an unread wait for a buffer an EOP flip of a later submission shows";
     AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, std::make_shared<TicketOutput>());
-    SubmitRenderingWait(program, memory, {name.c_str(), 0, false, false, true, {}});
+    const auto token = AgcDriverReserveEopFlip_nid_postfix({OutputHandle, 0, 1u, 0});
+    SubmitRenderingWait(program, memory, {name.c_str(), 0, false, false, true, {}}, {0xc0064900u, 0x06200504u, 0x42010000u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0u, token});
     failure = FailureOf([] { AgcDriverWaitIdle_nid_postfix(); });
     if (failure.find("a rendering wait first read after its submission") == std::string::npos) throw std::runtime_error(name + ": the driver reported '" + failure + "'");
     std::printf("%s: correct\n", name.c_str());
@@ -694,7 +717,7 @@ int RunTruncatedWait(std::string& failure) {
 int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 19> programs;
+    static std::array<StoreProgram, 20> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -724,15 +747,16 @@ int RunAll(std::string& failure) {
     }
     const auto output = std::make_shared<TicketOutput>();
     AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
-    const std::array<WaitCase, 6> renderingWaits{{
+    const std::array<WaitCase, 7> renderingWaits{{
         {"a rendering wait rewritten commands kept", 0, true, true, true, {0}},
         {"a rendering wait a dispatch wrote", 0, false, true, true, {1}},
         {"a rendering wait a dispatch wrote into unread commands", 0, false, false, true, {2}},
         {"a first rendering wait a dispatch wrote", 1, false, true, false, {0}},
-        {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
+        {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {0}},
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
+        {"a first rendering wait a dispatch wrote into unread commands for a buffer a later submission flips", 3, false, false, true, {0}},
     }};
-    const std::array<std::function<void()>, 23> waits{
+    const std::array<std::function<void()>, 25> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -750,6 +774,8 @@ int RunAll(std::string& failure) {
         [&] { RunRenderingWait(programs[cases.size() + 8], memory, output, renderingWaits[3]); },
         [&] { RunRenderingWait(programs[cases.size() + 9], memory, output, renderingWaits[4]); },
         [&] { RunRenderingWait(programs[cases.size() + 10], memory, output, renderingWaits[5]); },
+        [&] { RunWaitBehindRewind(memory, output); },
+        [&] { RunRenderingWait(programs[cases.size() + 15], memory, output, renderingWaits[6]); },
         [&] { RunWaitOfClosedOutput(programs[cases.size() + 13], memory, output, false); },
         [&] { RunWaitOfClosedOutput(programs[cases.size() + 14], memory, output, true); },
         [&] { RunRewrittenFlip(programs[cases.size() + 11], memory, output, true); },
