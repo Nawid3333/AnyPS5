@@ -2973,7 +2973,7 @@ float APS5_VABI sinf_nid_no_patch(float x) {
         return TrigfKernelSin(x + (hx > 0 ? -s4pio2 : s4pio2));
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3011,7 +3011,7 @@ float APS5_VABI cosf_nid_no_patch(float x) {
         return hx > 0 ? TrigfKernelSin(x - TrigfPio2[3]) : TrigfKernelSin(-TrigfPio2[3] - x);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3060,7 +3060,7 @@ float APS5_VABI tanf_nid_no_patch(float x) {
         return TrigfKernelTan(x + (hx > 0 ? -TrigfPio2[4] : TrigfPio2[4]), 1);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3959,7 +3959,7 @@ double APS5_VABI sin_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -3998,7 +3998,7 @@ double APS5_VABI cos_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4036,7 +4036,7 @@ double APS5_VABI tan_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4404,7 +4404,7 @@ static void SincosHost(double x, double& sine, double& cosine) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         sine = x - x;
         cosine = x - x;
@@ -5918,10 +5918,31 @@ double APS5_VABI fmod_nid_no_patch(double x, double y) {
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const double result = std::fmod(x, y);
-    errno = saved_errno;
-    return result;
+    if (ix < iy) return x;
+
+    constexpr std::uint64_t hidden = 1ull << 52;
+    const std::uint64_t sign = std::bit_cast<std::uint64_t>(x) & 0x8000000000000000ull;
+    if (ix == iy) return std::bit_cast<double>(sign);
+
+    const int xExponent = ix < hidden ? 1 : static_cast<int>(ix >> 52);
+    int yExponent = iy < hidden ? 1 : static_cast<int>(iy >> 52);
+    const std::uint64_t divisor = iy < hidden ? iy : (iy & (hidden - 1)) | hidden;
+    std::uint64_t remainder = ix < hidden ? ix : (ix & (hidden - 1)) | hidden;
+    int remaining = xExponent - yExponent;
+    do {
+        const int room = std::countl_zero(remainder);
+        const int shift = room < remaining ? room : remaining;
+        remainder = (remainder << shift) % divisor;
+        if (remainder == 0) return std::bit_cast<double>(sign);
+        remaining -= shift;
+    } while (remaining > 0);
+
+    const int leading = std::countl_zero(remainder) - std::countl_zero(hidden);
+    const int shift = leading < yExponent ? leading : yExponent - 1;
+    remainder <<= shift;
+    yExponent -= shift;
+    const auto exponent = static_cast<std::uint64_t>(yExponent - 1) << 52;
+    return std::bit_cast<double>(sign | (exponent + remainder));
 }
 
 
@@ -6004,6 +6025,22 @@ static void SetRemainderDomainError(long double x, long double y) {
     }
 }
 
+extern "C++" {
+template<typename TFloat, typename TBits>
+static void RaiseRemainderFlags(TFloat x, TFloat y) {
+    constexpr TBits infinity = std::bit_cast<TBits>(std::numeric_limits<TFloat>::infinity());
+    constexpr TBits mask = ~TBits{0} >> 1;
+    const auto ix = std::bit_cast<TBits>(x) & mask;
+    const auto iy = std::bit_cast<TBits>(y) & mask;
+    if (ix == infinity && iy <= infinity) {
+        _Feraise_nid_postfix(0x01);
+        return;
+    }
+    const volatile bool zero = y == 0;
+    if (zero && ix < infinity) _Feraise_nid_postfix(0x01);
+}
+}
+
 static int RemquoQuotient(std::uint16_t status, bool negative) {
     const int quotient = ((status >> 8) & 1) << 2 | ((status >> 14) & 1) << 1 | ((status >> 9) & 1);
     return negative ? -quotient : quotient;
@@ -6012,7 +6049,7 @@ static int RemquoQuotient(std::uint16_t status, bool negative) {
 float APS5_VABI remainderf_nid_no_patch(float x, float y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<float, std::uint32_t>(x, y);
     return static_cast<float>(remainder);
 }
 
@@ -6941,7 +6978,7 @@ int APS5_VABI ilogbf_nid_postfix(float x) { return BinaryExponent<std::uint32_t,
 double APS5_VABI remainder_nid_no_patch(double x, double y) {
     std::uint16_t status;
     const long double remainder = PartialRemainder(x, y, &status);
-    SetRemainderDomainError(x, y);
+    RaiseRemainderFlags<double, std::uint64_t>(x, y);
     return static_cast<double>(remainder);
 }
 
