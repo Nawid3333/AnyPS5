@@ -119,7 +119,6 @@ struct Submission {
     bool rootCopiedUnderWrite = false;
     bool rootUnread = false;
     PreparedWaits rootWaits;
-    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {

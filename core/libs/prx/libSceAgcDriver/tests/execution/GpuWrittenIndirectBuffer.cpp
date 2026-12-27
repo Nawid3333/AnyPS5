@@ -502,6 +502,45 @@ void NestedRewriteBeforeFlip(const GuestBlock& block, std::uint32_t marker) {
     Require(ready == 1, "the flip after an indirect buffer that grew when a dispatch wrote a nested call into it completed " + std::to_string(ready) + " times, expected 1");
 }
 
+enum class Reached { CallsAnother, Chained, ChainedInCalled, JumpsBack };
+
+void RunReached(const GuestBlock& block, std::uint32_t marker, Reached reached) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    std::array<std::uint32_t, CommandWords> fillers{};
+    fillers.fill(Filler);
+    for (const auto offset : {CommandsOffset, ChildOffset, BranchOffset}) std::memcpy(block.Bytes(offset), fillers.data(), sizeof(fillers));
+    Store(block, MarkerOffset, 0);
+    const auto call = [&](std::size_t offset, std::uint32_t flags = 0) { return Pm4(0x3f, {Low(block.At(offset)), High(block.At(offset)) & 0xffffu, CommandWords | flags}); };
+    const auto place = [&](std::size_t offset, const std::vector<std::uint32_t>& packet) { std::memcpy(block.Bytes(offset), packet.data(), packet.size() * sizeof(std::uint32_t)); };
+    const auto target = block.At(MarkerOffset);
+    const auto writeData = Pm4(0x37, {0x500u, Low(target), High(target), marker});
+    auto written = writeData;
+    auto run = call(CommandsOffset, Chain);
+    std::string kind = "a chained INDIRECT_BUFFER";
+    if (reached == Reached::CallsAnother) {
+        place(CommandsOffset + 32 * sizeof(std::uint32_t), call(ChildOffset));
+        run = call(CommandsOffset);
+        kind = "an INDIRECT_BUFFER that calls another one";
+    } else if (reached == Reached::ChainedInCalled) {
+        place(BranchOffset, run);
+        run = call(BranchOffset);
+        kind = "a chained INDIRECT_BUFFER in a called buffer";
+    } else if (reached == Reached::JumpsBack) {
+        place(ChildOffset, writeData);
+        written = call(ChildOffset, Chain);
+        written.push_back(Filler);
+        kind = "a chained INDIRECT_BUFFER whose written commands chain to the rest of the frame";
+    }
+    auto words = Dispatching(block, written);
+    words.insert(words.end(), run.begin(), run.end());
+    Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0, "GPU-written indirect buffer: the submission of " + kind + " failed");
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(target, sizeof(std::uint32_t));
+    const auto seen = Load(block, MarkerOffset);
+    Require(seen == marker, kind + " ran as it was at submission, not as the dispatch before it wrote it: the marker is " + std::to_string(seen) + ", expected " + std::to_string(marker));
+}
+
 int main() {
     try {
         {
@@ -523,6 +562,10 @@ int main() {
         WriteBeforeCopyLandedBeforeRun(block, 0x5eed0006u);
         RewrittenWaitBeforeOwnFlip(block);
         NestedRewriteBeforeFlip(block, 0x5eed0007u);
+        RunReached(block, 0x5eed0008u, Reached::CallsAnother);
+        RunReached(block, 0x5eed0009u, Reached::Chained);
+        RunReached(block, 0x5eed000au, Reached::ChainedInCalled);
+        RunReached(block, 0x5eed000bu, Reached::JumpsBack);
         AgcDriverShutdown_nid_postfix();
         std::puts("GPU-written indirect buffer: indirect buffers run what the dispatch before them wrote");
         return 0;

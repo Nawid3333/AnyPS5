@@ -44,33 +44,31 @@ bool pendingWriteOver(const std::uint32_t* target, std::size_t words) {
 }
 
 struct SegmentCopyStart {
+    std::size_t start;
+    const std::uint32_t* target;
+    std::size_t words;
     std::uint64_t generation;
     bool underWrite;
-    std::size_t lowered;
     std::size_t segments;
     std::shared_ptr<const std::vector<std::uint32_t>> source;
 };
 
 SegmentCopyStart startSegmentCopy(const Submission& submission, const std::uint32_t* target, std::size_t words) {
-    SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), submission.loweredPackets, submission.indirectSegments.size(), nullptr};
-    if (ShaderRecompiler::GcnGuestShaders()) copied.source = std::make_shared<const std::vector<std::uint32_t>>(target, target + words);
+    SegmentCopyStart copied{submission.commands.size(), target, words, GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), submission.indirectSegments.size(), nullptr};
+    copied.source = std::make_shared<const std::vector<std::uint32_t>>(target, target + words);
     return copied;
 }
 
 bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packet) {
     if (!ShaderRecompiler::GcnGuestShaders() || Pm4::Predicated(packet[0])) return false;
     if (((packet[0] >> 8u) & 0xffu) == GcnPackets::OpReleaseMem && (packet.size() != 7 || Pm4::GcnReleaseRunsAsWritten(packet))) return false;
-    if (!GcnPackets::Lower(submission.commands, packet)) return false;
-    ++submission.loweredPackets;
-    return true;
+    return GcnPackets::Lower(submission.commands, packet);
 }
 
-void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words, const SegmentCopyStart& copied) {
-    const auto* copiedFrom = copied.source != nullptr ? copied.source->data() : target;
-    const bool same = submission.commands.size() - start == words && std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), copiedFrom);
-    const bool lowered = !same && copied.source != nullptr && submission.loweredPackets != copied.lowered;
-    if (!same && !lowered) return;
-    submission.indirectSegments.insert(submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(copied.segments), Submission::IndirectSegment{start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words), submission.commands.size() - start, lowered ? copied.source : nullptr});
+void noteIndirectSegment(Submission& submission, const SegmentCopyStart& copied) {
+    const auto commands = std::span(submission.commands).subspan(copied.start);
+    if (commands.empty()) return;
+    submission.indirectSegments.insert(submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(copied.segments), Submission::IndirectSegment{copied.start, copied.target, copied.words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(copied.target, copied.words), commands.size(), std::ranges::equal(commands, *copied.source) ? nullptr : copied.source});
 }
 
 void collectLabelDwords(std::span<const std::uint32_t> packet, std::set<std::uint64_t>& dwords) {
@@ -279,14 +277,18 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
     std::size_t markWords = words;
     std::size_t sinceMark = 0;
     std::size_t markSpan = 1;
+    std::vector<SegmentCopyStart> links;
     for (;;) {
         const std::uint32_t* chained = nullptr;
         std::size_t chainedWords = 0;
-        if (copyLink(submission, guest, words, budget, depth, chained, chainedWords, origin)) return true;
-        if (chained == nullptr) return false;
+        if (copyLink(submission, links.empty() ? guest : links.back().source->data(), words, budget, depth, chained, chainedWords, links.empty() ? origin : guest)) return true;
+        if (chained == nullptr) {
+            for (auto link = links.rbegin(); link != links.rend(); ++link) noteIndirectSegment(submission, *link);
+            return false;
+        }
         guest = chained;
         words = chainedWords;
-        origin = nullptr;
+        links.push_back(startSegmentCopy(submission, guest, words));
         require(guest != markGuest || words != markWords, "a chained indirect buffer leads back to a buffer of its own chain (a jump loop)");
         if (++sinceMark == markSpan) {
             markGuest = guest;
@@ -345,13 +347,12 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             const std::size_t targetWords = guest[cursor + 10] & 0xfffffu;
             if (targetWords != 0) {
                 GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
-                const auto start = submission.commands.size();
                 const auto copied = startSegmentCopy(submission, target, targetWords);
-                if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
+                if (copySegment(submission, copied.source->data(), targetWords, budget, depth + 1, target)) {
                     require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                     return true;
                 }
-                noteIndirectSegment(submission, start, target, targetWords, copied);
+                noteIndirectSegment(submission, copied);
                 if (guarded.empty()) return false;
             }
             cursor += count;
@@ -388,14 +389,13 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 chainedWords = targetWords;
                 return false;
             }
-            const auto start = submission.commands.size();
             const auto copied = startSegmentCopy(submission, target, targetWords);
-            if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
+            if (copySegment(submission, copied.source->data(), targetWords, budget, depth + 1, target)) {
                 require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                 resumeAfter(cursor + count);
                 return true;
             }
-            noteIndirectSegment(submission, start, target, targetWords, copied);
+            noteIndirectSegment(submission, copied);
             cursor += count;
             continue;
         }
@@ -469,32 +469,34 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     const auto copiedWords = segment.copiedWords;
     const auto end = segment.start + copiedWords;
     if (segment.source != nullptr ? std::ranges::equal(words, *segment.source) : std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
+    const auto keepCopy = [&](const char* reason) {
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[gpu] indirect buffer 0x%llx (%zu dwords) changed since its submission but runs as copied: %s\n", static_cast<unsigned long long>(address), segment.words, reason);
+        return false;
+    };
     Submission expanded{};
     expanded.queue = submission.queue;
     std::size_t budget = std::size_t{1} << 26u;
     try {
-        if (copySegment(expanded, words.data(), words.size(), budget, 0)) return false;
+        if (copySegment(expanded, words.data(), words.size(), budget, 0)) return keepCopy("it holds a REWIND now");
         validate(expanded, segment.target, false);
         readRegisterLists(expanded);
     } catch (const std::exception& error) {
-        static std::atomic<int> reported{0};
-        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[gpu] indirect buffer 0x%llx (%zu dwords) changed since its submission but runs as copied: %s\n", static_cast<unsigned long long>(address), segment.words, error.what());
-        return false;
+        return keepCopy(error.what());
     }
     const auto inside = [&](std::size_t cursor) { return cursor >= segment.start && cursor < end; };
-    if (std::ranges::any_of(submission.flips, [&](const auto& entry) { return inside(entry.first); })) return false;
+    if (std::ranges::any_of(submission.flips, [&](const auto& entry) { return inside(entry.first); })) return keepCopy("its copy holds a flip");
     {
         std::lock_guard lock(mutex);
         for (std::size_t cursor = 0; cursor < expanded.commands.size(); cursor += Pm4::FillerPacket(expanded.commands[cursor]) ? 1u : Pm4::PacketWords(expanded.commands[cursor])) {
             const auto* packet = expanded.commands.data() + cursor;
-            if (packet[0] == FlipPacketHeader) return false;
-            if (EopRelease(std::span(expanded.commands).subspan(cursor)) && eopFlips.contains(packet[7])) return false;
+            if (packet[0] == FlipPacketHeader || (EopRelease(std::span(expanded.commands).subspan(cursor)) && eopFlips.contains(packet[7]))) return keepCopy("it holds a flip now");
             if (packet[0] != RenderingWaitPacketHeader) continue;
             const std::pair<std::uint32_t, std::uint32_t> target{packet[1], packet[2]};
             const auto prepared = segment.waits != nullptr ? segment.waits->find(target) : Submission::PreparedWaits::const_iterator{};
             if (segment.waits == nullptr || prepared == segment.waits->end()) {
                 renderingWaitTargets.insert(target);
-                return false;
+                return keepCopy("it holds a rendering wait on a buffer that none waited for before");
             }
             expanded.renderingWaits.emplace(cursor, prepared->second);
         }
