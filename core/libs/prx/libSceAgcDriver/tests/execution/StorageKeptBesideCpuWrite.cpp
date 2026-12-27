@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -52,6 +53,7 @@ using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::StorageTexture;
 
 constexpr std::uint32_t Width = 64;
+constexpr std::uint32_t FormatRg32Float = 64;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TileLinear = 0;
@@ -71,15 +73,19 @@ constexpr std::uint8_t CpuByte = 0x5a;
 constexpr std::size_t LateInWrittenPage = WrittenPageOffset + 0x400;
 constexpr std::size_t LateInOtherPage = 0x3c00;
 constexpr std::size_t LateBytes = 0x40;
+constexpr std::size_t LatePageOffset = 0x3000;
 constexpr std::uint8_t LateByte = 0xa5;
+constexpr std::uint8_t FilledByte = 0x33;
 
 alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u, 0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 11> AddOneCode{0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0xf0000f08u, 0x00000804u, 0xbf8c0000u, 0x061010f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u};
 
 struct Surface {
     const char* name;
     std::uint32_t width;
     std::uint32_t height;
     std::uint32_t tileMode;
+    std::uint32_t format = FormatRgba16Float;
 };
 
 std::array<std::uint32_t, 8> Descriptor(const void* texels, const Surface& surface) {
@@ -88,14 +94,14 @@ std::array<std::uint32_t, 8> Descriptor(const void* texels, const Surface& surfa
     const auto address = reinterpret_cast<std::uintptr_t>(texels);
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (FormatRgba16Float << 20u) | (((width - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (surface.format << 20u) | (((width - 1u) & 3u) << 30u),
         ((width - 1u) >> 2u) | ((height - 1u) << 14u),
         0xfacu | (surface.tileMode << 20u) | (Type2D << 28u),
         0u, 0u, 0u, 0u,
     };
 }
 
-void Dispatch(std::uint8_t* texels, const Surface& surface, std::uint32_t groupsWide, std::uint32_t groupsHigh) {
+void Dispatch(std::uint8_t* texels, const Surface& surface, std::uint32_t groupsWide, std::uint32_t groupsHigh, std::span<const std::uint32_t> shader = WriteCode) {
     std::vector<std::uint32_t> data;
     const auto texture = Descriptor(texels, surface);
     data.insert(data.end(), texture.begin(), texture.end());
@@ -109,7 +115,7 @@ void Dispatch(std::uint8_t* texels, const Surface& surface, std::uint32_t groups
     };
     const std::array<std::uint32_t, 3> shape{8, 8, 1};
     registers(0x207, shape);
-    const auto code = reinterpret_cast<std::uintptr_t>(WriteCode.data());
+    const auto code = reinterpret_cast<std::uintptr_t>(shader.data());
     const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)};
     registers(0x20c, program);
     const std::array<std::uint32_t, 1> resource{(static_cast<std::uint32_t>(data.size()) << 1u) | (7u << 7u) | (1u << 11u)};
@@ -258,11 +264,19 @@ bool CpuBytesSurviveOverImage(const Image& image) {
 
 std::uint8_t* lateSurface = nullptr;
 std::size_t lateOffset = 0;
+std::size_t lateBytes = LateBytes;
 
 void StoreLate(std::uint64_t address, std::size_t bytes) {
     const auto block = reinterpret_cast<std::uint64_t>(lateSurface);
     if (lateSurface == nullptr || address >= block + BlockBytes || address + bytes <= block) return;
-    std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, LateBytes);
+    std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, lateBytes);
+}
+
+void (*flushBeforeRead)(std::uint64_t, std::size_t) = nullptr;
+
+void WriteBeforeRead(std::uint64_t address, std::size_t bytes) {
+    if (flushBeforeRead != nullptr) flushBeforeRead(address, bytes);
+    StoreLate(address, bytes);
 }
 
 bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
@@ -309,14 +323,115 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     if (late) {
         std::fill_n(expected.begin() + *late, LateBytes, LateByte);
         lateOffset = *late;
+        lateBytes = LateBytes;
         lateSurface = surface.Data();
         AgcDriver::GuestMemory::SetStoreGuard(&StoreLate);
         StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(surface.Data()), bytes);
         AgcDriver::GuestMemory::SetStoreGuard(nullptr);
-        Require(std::exchange(lateSurface, nullptr) == nullptr, "storage kept beside a CPU write: the other pages were not stored by the CPU, so nothing keeps a later CPU write from being overwritten");
+        if (std::exchange(lateSurface, nullptr) != nullptr) return Report(std::string(image.name) + ", one page written, " + name, "the other pages were not stored by the CPU, so nothing keeps a later CPU write from being overwritten");
     }
     Read(surface.Data(), bytes);
     return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
+}
+
+bool DeviceStoresCountAsCpuWrites() {
+    GuestSurface probe;
+    const Surface image{"probe", 256, 64, TileLinear};
+    constexpr std::size_t blocks = 2;
+    const auto address = reinterpret_cast<std::uint64_t>(probe.Data());
+    Dispatch(probe.Data(), image);
+    StorageTexture::FlushPending(address, blocks * BlockBytes);
+    const std::vector<std::uint64_t> since(blocks, AgcDriver::GuestMemory::TrackerGeneration());
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::CollectWritesUncached(address, blocks * BlockBytes);
+    std::array<std::uint8_t, blocks> changed{};
+    std::array<std::uint8_t, blocks> cpu{};
+    return AgcDriver::GuestMemory::ChangedBlocks(address, blocks * BlockBytes, since, changed, cpu) && std::any_of(cpu.begin(), cpu.end(), [](std::uint8_t written) { return written != 0; });
+}
+
+using Steps = std::vector<std::function<void(std::uint8_t*)>>;
+
+bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const Steps& steps, const Steps& between = {}) {
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    GuestSurface settled;
+    for (const auto& step : steps) {
+        step(settled.Data());
+        StorageTexture::FlushAllPending("test");
+        Read(settled.Data(), bytes);
+    }
+    GuestSurface surface;
+    for (std::size_t k = 0; k < steps.size(); ++k) {
+        steps[k](surface.Data());
+        if (k == 0 && !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+            Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
+            std::cout << "storage kept beside a CPU write, " << image.name << ", " << name << ": not run, the image is outside the write watch\n";
+            return true;
+        }
+        if (k < between.size() && between[k]) between[k](surface.Data());
+    }
+    Read(surface.Data(), bytes);
+    return Report(std::string(image.name) + ", " + name, FirstDifference(surface.Data(), settled.Data(), bytes, "is not what the same steps leave one at a time"));
+}
+
+bool OrdersAgree(const Surface& image, bool requireWatch) {
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    auto other = image;
+    other.format = FormatRg32Float;
+    const auto first = [image](std::uint8_t* at) { Dispatch(at, image); };
+    const auto second = [other](std::uint8_t* at) { Dispatch(at, other); };
+    const auto secondInPart = [other](std::uint8_t* at) { Dispatch(at, other, other.width / GroupTexels, 2); };
+    const auto page = [](std::uint8_t* at) { std::memset(at + WrittenPageOffset, CpuByte, PageBytes); };
+    const auto pageOfNextBlock = [](std::uint8_t* at) { std::memset(at + BlockBytes + WrittenPageOffset, CpuByte, PageBytes); };
+    const auto fill = [](std::uint8_t* at) { std::memset(at, FilledByte, BlockBytes); };
+    const auto storeOverCpu = [bytes](std::uint8_t* at) { StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(at), bytes, nullptr, "idle"); };
+    const auto storeFails = [bytes](std::uint8_t* at) {
+        StorageTexture::SetStoreFailureForTest(true);
+        bool failed = false;
+        try {
+            StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(at), bytes);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(failed, "storage kept beside a CPU write: the injected failure did not reach the store");
+    };
+    const auto storeWithLatePage = [bytes](std::size_t offset, bool atRead, const char* reason) {
+        return [=](std::uint8_t* at) {
+            lateOffset = offset;
+            lateBytes = PageBytes;
+            lateSurface = at;
+            flushBeforeRead = AgcDriver::GuestMemory::CurrentFlushHook();
+            if (atRead) AgcDriver::GuestMemory::SetFlushHook(&WriteBeforeRead);
+            else AgcDriver::GuestMemory::SetStoreGuard(&StoreLate);
+            StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(at), bytes, nullptr, reason);
+            AgcDriver::GuestMemory::SetFlushHook(flushBeforeRead);
+            AgcDriver::GuestMemory::SetStoreGuard(nullptr);
+            if (std::exchange(lateSurface, nullptr) != nullptr) std::memset(at + lateOffset, LateByte, lateBytes);
+        };
+    };
+    static const bool watchSeesDevice = DeviceStoresCountAsCpuWrites();
+    const auto useImage = [image](std::uint8_t* at) {
+        if (watchSeesDevice) Dispatch(at, image, 1, 1);
+        else Dispatch(at, image, image.width / GroupTexels, image.height / GroupTexels, AddOneCode);
+    };
+    bool passed = true;
+    for (const std::string reason : {"memory access", "idle"}) {
+        constexpr auto nextBlock = BlockBytes + LatePageOffset;
+        passed = StepsAgree(image, requireWatch, ("the next block written during the store, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, false, reason.c_str()), useImage}) && passed;
+        passed = StepsAgree(image, requireWatch, ("another page written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(LatePageOffset, true, reason.c_str()), useImage}) && passed;
+        passed = StepsAgree(image, requireWatch, ("the next block written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, true, reason.c_str()), useImage}) && passed;
+    }
+    passed = StepsAgree(image, requireWatch, "a store that fails", {first, page}, {{}, storeFails}) && passed;
+    if (image.tileMode == TileLinear && watchSeesDevice) {
+        std::cout << "storage kept beside a CPU write, " << image.name << ", another format: not run, the write watch takes this device's own stores for CPU writes\n";
+        return passed;
+    }
+    passed = StepsAgree(image, requireWatch, "another format over a part, no page written", {second, first, secondInPart}) && passed;
+    passed = StepsAgree(image, requireWatch, "another format written over a part", {second, first, page, secondInPart}) && passed;
+    passed = StepsAgree(image, requireWatch, "another format written over all of it", {second, first, page, second}) && passed;
+    passed = StepsAgree(image, requireWatch, "results taken over from another format", {second, pageOfNextBlock, fill, first, secondInPart, page}, {{}, storeOverCpu}) && passed;
+    passed = StepsAgree(image, requireWatch, "a page written after a part of another format's results", {second, first, secondInPart, page}) && passed;
+    return passed;
 }
 
 }
@@ -369,6 +484,7 @@ int main(int argc, char** argv) {
             passed = OtherPagesSurvive(surface, NextUse::Dispatch, "dispatched again", requireWatch) && passed;
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "written again there during the store", requireWatch, LateInWrittenPage) && passed;
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "another page written during the store", requireWatch, LateInOtherPage) && passed;
+            passed = OrdersAgree(surface, requireWatch) && passed;
         }
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
