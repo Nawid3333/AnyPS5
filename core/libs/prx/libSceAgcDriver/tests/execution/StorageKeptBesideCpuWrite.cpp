@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -48,6 +49,10 @@ constexpr std::size_t BesideBytes = 0x100;
 constexpr std::size_t PageBytes = 0x1000;
 constexpr std::size_t WrittenPageOffset = 0x9000;
 constexpr std::uint8_t CpuByte = 0x5a;
+constexpr std::size_t LateInWrittenPage = WrittenPageOffset + 0x400;
+constexpr std::size_t LateInOtherPage = 0x3c00;
+constexpr std::size_t LateBytes = 0x40;
+constexpr std::uint8_t LateByte = 0xa5;
 
 alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u, 0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u};
 
@@ -232,9 +237,18 @@ bool CpuBytesSurviveOverImage(const Image& image) {
     return Report(std::string(image.name) + ", written over", FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
 }
 
+std::uint8_t* lateSurface = nullptr;
+std::size_t lateOffset = 0;
+
+void StoreLate(std::uint64_t address, std::size_t bytes) {
+    const auto block = reinterpret_cast<std::uint64_t>(lateSurface);
+    if (lateSurface == nullptr || address >= block + BlockBytes || address + bytes <= block) return;
+    std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, LateBytes);
+}
+
 enum class NextUse { CpuRead, Dispatch };
 
-bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool requireWatch) {
+bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool requireWatch, std::optional<std::size_t> late = {}) {
     const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
     GuestSurface reference;
     Dispatch(reference.Data(), image);
@@ -254,6 +268,15 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     }
     std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
     if (use == NextUse::Dispatch) Dispatch(surface.Data(), image, 1, 1);
+    if (late) {
+        std::fill_n(expected.begin() + *late, LateBytes, LateByte);
+        lateOffset = *late;
+        lateSurface = surface.Data();
+        AgcDriver::GuestMemory::SetStoreGuard(&StoreLate);
+        StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(surface.Data()), bytes);
+        AgcDriver::GuestMemory::SetStoreGuard(nullptr);
+        Require(std::exchange(lateSurface, nullptr) == nullptr, "storage kept beside a CPU write: the other pages were not stored by the CPU, so nothing keeps a later CPU write from being overwritten");
+    }
     Read(surface.Data(), bytes);
     return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
 }
@@ -294,6 +317,8 @@ int main(int argc, char** argv) {
         for (const auto& surface : surfaces) {
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "read by the CPU", requireWatch) && passed;
             passed = OtherPagesSurvive(surface, NextUse::Dispatch, "dispatched again", requireWatch) && passed;
+            passed = OtherPagesSurvive(surface, NextUse::CpuRead, "written again there during the store", requireWatch, LateInWrittenPage) && passed;
+            passed = OtherPagesSurvive(surface, NextUse::CpuRead, "another page written during the store", requireWatch, LateInOtherPage) && passed;
         }
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
