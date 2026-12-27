@@ -288,6 +288,49 @@ void WriteAndFlushBeforeRead(std::uint64_t address, std::size_t bytes) {
     Require(!pending || StorageTexture::AnyPendingInside(address, bytes, nullptr), "a second store of the image ran inside the first one's read of guest memory");
 }
 
+void WriteAndCollectBeforeRead(std::uint64_t address, std::size_t bytes) {
+    const auto* surface = lateSurface;
+    WriteBeforeRead(address, bytes);
+    if (surface != nullptr && lateSurface == nullptr) AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uint64_t>(surface) + lateOffset, lateBytes);
+}
+
+bool EdgeSurvivesLateNeighbour(const Image& image, bool requireWatch) {
+    GuestSurface reference;
+    Dispatch(reference.Data(), image.height);
+    StorageTexture::FlushAllPending("test");
+    Read(reference.Data(), SurfaceBytes);
+    GuestSurface surface;
+    auto* guest = surface.Data();
+    Dispatch(guest, image.height);
+    if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(guest), image.Bytes())) {
+        Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write beside it is seen");
+        std::cout << "storage kept beside a CPU write, " << image.name << ", neighbour written during the store: not run, the image left the write watch\n";
+        return true;
+    }
+    std::memset(guest + WrittenPageOffset, CpuByte, PageBytes);
+    lateOffset = image.readFrom + BesideOffset;
+    lateBytes = BesideBytes;
+    lateStored = false;
+    lateSurface = guest;
+    flushBeforeRead = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(&WriteAndCollectBeforeRead);
+    StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(guest), image.Bytes(), nullptr, "idle");
+    AgcDriver::GuestMemory::SetFlushHook(flushBeforeRead);
+    lateSurface = nullptr;
+    if (!lateStored) {
+        Require(!requireWatch, "storage kept beside a CPU write: the store did not read the memory it was compared with");
+        std::cout << "storage kept beside a CPU write, " << image.name << ", neighbour written during the store: not run, the store read no memory\n";
+        return true;
+    }
+    Read(guest, image.Bytes());
+    std::vector<std::uint8_t> expected(reference.Data(), reference.Data() + image.Bytes());
+    std::fill_n(expected.begin() + WrittenPageOffset, PageBytes, CpuByte);
+    auto failure = FirstDifference(guest, expected.data(), image.Bytes(), "of the image is wrong");
+    const auto* neighbour = guest + image.readFrom + BesideOffset;
+    if (failure.empty() && !std::all_of(neighbour, neighbour + BesideBytes, [](std::uint8_t byte) { return byte == LateByte; })) failure = "the CPU's bytes beside the image were overwritten";
+    return Report(std::string(image.name) + ", neighbour written during the store", failure);
+}
+
 bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
     GuestSurface probe;
     const Surface image{"probe", 128, 128, TileRenderX64KiB};
@@ -523,6 +566,7 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             passed = CpuBytesSurviveOverImage(image) && passed;
         }
+        passed = EdgeSurvivesLateNeighbour(images.back(), requireWatch) && passed;
         constexpr std::array<Surface, 3> surfaces{{
             {"a linear image of two blocks", 256, 64, TileLinear},
             {"a tiled image of two blocks", 128, 128, TileRenderX64KiB},

@@ -3894,6 +3894,19 @@ void appendRanges(GuestRanges& ranges, const GuestRanges& more) {
     for (const auto& [from, to] : more) appendRange(ranges, from, to);
 }
 
+GuestRanges storedPages(const GuestRanges& ranges, std::uint64_t generation) {
+    constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+    GuestRanges stored;
+    for (const auto& [from, to] : ranges) {
+        for (auto at = from; at < to;) {
+            const auto stop = std::min(to, (at / page + 1) * page);
+            if (GuestMemory::StoredOver(at, static_cast<std::size_t>(stop - at), generation)) appendRange(stored, at, stop);
+            at = stop;
+        }
+    }
+    return stored;
+}
+
 GuestRanges outsideOf(const GuestRanges& ranges, const GuestRanges& removed) {
     GuestRanges outside;
     std::size_t next = 0;
@@ -10293,8 +10306,9 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers) {
         }
     }
     if (besideCpuWrites) {
-        GuestRanges late;
-        GuestMemory::CollectWrittenBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), walked, late);
+        GuestRanges written;
+        GuestMemory::CollectWrittenBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), walked, written);
+        const auto late = storedPages(written, walked);
         keep = outsideOf(keep, late);
         spans = outsideOf(spans, late);
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
