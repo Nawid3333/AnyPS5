@@ -265,11 +265,13 @@ bool CpuBytesSurviveOverImage(const Image& image) {
 std::uint8_t* lateSurface = nullptr;
 std::size_t lateOffset = 0;
 std::size_t lateBytes = LateBytes;
+bool lateStored = false;
 
 void StoreLate(std::uint64_t address, std::size_t bytes) {
     const auto block = reinterpret_cast<std::uint64_t>(lateSurface);
     if (lateSurface == nullptr || address >= block + BlockBytes || address + bytes <= block) return;
     std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, lateBytes);
+    lateStored = true;
 }
 
 void (*flushBeforeRead)(std::uint64_t, std::size_t) = nullptr;
@@ -277,6 +279,13 @@ void (*flushBeforeRead)(std::uint64_t, std::size_t) = nullptr;
 void WriteBeforeRead(std::uint64_t address, std::size_t bytes) {
     if (flushBeforeRead != nullptr) flushBeforeRead(address, bytes);
     StoreLate(address, bytes);
+}
+
+void WriteAndFlushBeforeRead(std::uint64_t address, std::size_t bytes) {
+    StoreLate(address, bytes);
+    const bool pending = StorageTexture::AnyPendingInside(address, bytes, nullptr);
+    if (flushBeforeRead != nullptr) flushBeforeRead(address, bytes);
+    Require(!pending || StorageTexture::AnyPendingInside(address, bytes, nullptr), "a second store of the image ran inside the first one's read of guest memory");
 }
 
 bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
@@ -351,7 +360,44 @@ bool DeviceStoresCountAsCpuWrites() {
 
 using Steps = std::vector<std::function<void(std::uint8_t*)>>;
 
-bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const Steps& steps, const Steps& between = {}) {
+bool StoredOnceWhenWrittenOver(const Surface& image, bool requireWatch) {
+    const auto name = std::string(image.name) + ", every page written while an explicit store reads it";
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    GuestSurface surface;
+    const auto address = reinterpret_cast<std::uint64_t>(surface.Data());
+    Dispatch(surface.Data(), image);
+    if (!AgcDriver::GuestMemory::Watched(address, bytes)) {
+        Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
+        std::cout << "storage kept beside a CPU write, " << name << ": not run, the image is outside the write watch\n";
+        return true;
+    }
+    std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
+    const auto texture = StorageTexture::FindPending(address, bytes);
+    Require(texture != nullptr, "storage kept beside a CPU write: the dispatched image has no results pending");
+    lateOffset = 0;
+    lateBytes = bytes;
+    lateStored = false;
+    lateSurface = surface.Data();
+    flushBeforeRead = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(&WriteAndFlushBeforeRead);
+    std::string failure;
+    try {
+        texture->WriteBack();
+    } catch (const std::runtime_error& error) {
+        failure = error.what();
+    }
+    AgcDriver::GuestMemory::SetFlushHook(flushBeforeRead);
+    lateSurface = nullptr;
+    if (failure.empty() && !lateStored) failure = "the store did not read guest memory, so nothing was written during the read";
+    Read(surface.Data(), bytes);
+    const std::vector<std::uint8_t> expected(bytes, LateByte);
+    if (failure.empty()) failure = FirstDifference(surface.Data(), expected.data(), bytes, "written by the CPU was overwritten");
+    return Report(name, failure);
+}
+
+enum class Late { None, DuringStore };
+
+bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const Steps& steps, const Steps& between = {}, Late late = Late::None) {
     const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
     GuestSurface settled;
     for (const auto& step : steps) {
@@ -360,6 +406,7 @@ bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const
         Read(settled.Data(), bytes);
     }
     GuestSurface surface;
+    lateStored = false;
     for (std::size_t k = 0; k < steps.size(); ++k) {
         steps[k](surface.Data());
         if (k == 0 && !AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
@@ -369,6 +416,7 @@ bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const
         }
         if (k < between.size() && between[k]) between[k](surface.Data());
     }
+    if (late == Late::DuringStore && !lateStored) return Report(std::string(image.name) + ", " + name, "the CPU's write did not fall into the store");
     Read(surface.Data(), bytes);
     return Report(std::string(image.name) + ", " + name, FirstDifference(surface.Data(), settled.Data(), bytes, "is not what the same steps leave one at a time"));
 }
@@ -417,10 +465,11 @@ bool OrdersAgree(const Surface& image, bool requireWatch) {
     bool passed = true;
     for (const std::string reason : {"memory access", "idle"}) {
         constexpr auto nextBlock = BlockBytes + LatePageOffset;
-        passed = StepsAgree(image, requireWatch, ("the next block written during the store, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, false, reason.c_str()), useImage}) && passed;
-        passed = StepsAgree(image, requireWatch, ("another page written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(LatePageOffset, true, reason.c_str()), useImage}) && passed;
-        passed = StepsAgree(image, requireWatch, ("the next block written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, true, reason.c_str()), useImage}) && passed;
+        passed = StepsAgree(image, requireWatch, ("the next block written during the store, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, false, reason.c_str()), useImage}, {}, Late::DuringStore) && passed;
+        passed = StepsAgree(image, requireWatch, ("another page written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(LatePageOffset, true, reason.c_str()), useImage}, {}, Late::DuringStore) && passed;
+        passed = StepsAgree(image, requireWatch, ("the next block written before the store reads it, " + reason).c_str(), {first, page, storeWithLatePage(nextBlock, true, reason.c_str()), useImage}, {}, Late::DuringStore) && passed;
     }
+    passed = StoredOnceWhenWrittenOver(image, requireWatch) && passed;
     passed = StepsAgree(image, requireWatch, "a store that fails", {first, page}, {{}, storeFails}) && passed;
     if (image.tileMode == TileLinear && watchSeesDevice) {
         std::cout << "storage kept beside a CPU write, " << image.name << ", another format: not run, the write watch takes this device's own stores for CPU writes\n";
