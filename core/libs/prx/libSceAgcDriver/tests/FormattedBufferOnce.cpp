@@ -181,6 +181,12 @@ int main() {
             request.target.robustBufferAccess2 = robust;
             return Count(Recompile(request).spirv.Words());
         };
+        constexpr std::array<std::uint32_t, 5> copyOne{0xe0301000u, 0x80000100u, 0xe0781000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 5> copyFour{0xe0381000u, 0x80000100u, 0xe0781000u, 0x80010100u, 0xbf810000u};
+        const auto fourDwords = compileStores(copyFour, true);
+        const auto dwordOrderings = fourDwords.orderings - compileStores(copyOne, true).orderings;
+        Check(dwordOrderings == 6u, "three more dwords of a buffer load emitted " + std::to_string(dwordOrderings) + " comparisons (expected 6: one with the descriptor's bound and one with the binding's length for each)");
+        Check(fourDwords.lengthSelects == 0u, "a buffer load and store emitted " + std::to_string(fourDwords.lengthSelects) + " OpSelect on OpArrayLength, which NVIDIA's compute compiler does not survive");
         constexpr std::array<std::uint32_t, 11> guardedStores{
             0x34040082u, 0x7d8800ffu, 32u, 0xbf8a0000u, 0xe0701000u, 0x80010002u, 0xbf860003u, 0xbf8a0000u, 0xe0701100u, 0x80010002u, 0xbf810000u,
         };
