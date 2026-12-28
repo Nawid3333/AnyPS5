@@ -1065,6 +1065,9 @@ class PreparationTests(unittest.TestCase):
             ('{"titleId":"PPSA00001","localizedParameters":[]}', "localizedParameters must be an object"),
             ('{"titleId":"PPSA00001","localizedParameters":{"defaultLanguage":[]}}', "defaultLanguage must be a string"),
             ('{"titleId":"PPSA00001","localizedParameters":{"en-US":null}}', "localized entry must be an object"),
+            ('{"titleId":"PPSA00001","defaultLanguage":null,"localizedParameters":{}}', "defaultLanguage must be a string"),
+            ('{"titleId":"PPSA00001","defaultLanguage":"fr-FR","localizedParameters":{"fr-FR":null,"en-US":{}}}',
+             "localized entry must be an object"),
             ('{"titleId":"PPSA00001","contentVersion":4}', "contentVersion must be a string"),
         )
         for text, message in cases:
@@ -1099,6 +1102,24 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(sorted(found), ["PPSA00001", "PPSA00002"])
         self.assertEqual(found["PPSA00001"]["version"], "01.000.110")
         self.assertEqual(found["PPSA00001"]["name"], "Light")
+
+    def test_discover_uses_runtime_language_fallbacks(self):
+        param = package(self.root / "pkg", "PPSA00001") / "sce_sys/param.json"
+        english = {"titleName": "English"}
+        french = {"titleName": "French"}
+        japanese = {"titleName": "Japanese"}
+        cases = (
+            ({"defaultLanguage": "fr-FR"}, {"en-US": english, "fr-FR": french}, "French"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "ja-JP", "fr-FR": french, "ja-JP": japanese}, "Japanese"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "es-ES", "fr-FR": french, "en-US": english}, "English"),
+            ({}, {"fr-FR": french}, "French"),
+            ({}, {"defaultLanguage": "es-ES", "ja-JP": japanese, "fr-FR": french}, "Japanese"),
+        )
+        for root, localized, expected in cases:
+            with self.subTest(root=root, localized=localized):
+                data = {"titleId": "PPSA00001", **root, "localizedParameters": localized}
+                param.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(title_run.discover([self.root])["PPSA00001"]["name"], expected)
 
     def test_overlapping_game_directories_find_each_package_once(self):
         games = self.root / "games"
@@ -2225,6 +2246,47 @@ class PadTests(unittest.TestCase):
                                     ready_after=0.5, extra_env={"APS5_PAD_RECORD": "previous.txt"})
         self.assertEqual(env["APS5_PAD_RECORD"], "previous.txt")
         self.assertGreaterEqual(result["pad_queued_s"], 0.5)
+
+    def test_pad_recording_cannot_be_replaced_by_timeline(self):
+        pad = {"after_s": 0, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["cross"]}]}
+        command = self.work / "pad-input.txt"
+        original = b"APS5_PAD_RECORDING 1\n0 0 128 128 128 128 0 0\n"
+        for name in (command.name, str(command), "record-link.txt"):
+            with self.subTest(name=name):
+                if name == "record-link.txt":
+                    try:
+                        (self.work / name).symlink_to(command)
+                    except OSError as error:
+                        self.skipTest(f"symlinks unavailable: {error}")
+                command.write_bytes(original)
+                with patch.object(title_run, "running", side_effect=AssertionError("unexpected launch")), \
+                        self.assertRaisesRegex(SystemExit, "APS5_PAD_RECORD.*pad-input.txt"):
+                    self.run_with(pad, extra_env={"APS5_PAD_RECORD": name})
+                self.assertEqual(command.read_bytes(), original)
+
+        alternate = self.work / "PAD-INPUT.TXT"
+        aliases = alternate.exists()
+        for existing in (False, True):
+            with self.subTest(existing=existing, aliases=aliases):
+                command.unlink(missing_ok=True)
+                if existing:
+                    alternate.write_bytes(b"previous")
+                if aliases:
+                    with self.assertRaisesRegex(SystemExit, "APS5_PAD_RECORD.*pad-input.txt"):
+                        self.run_with(pad, extra_env={"APS5_PAD_RECORD": alternate.name})
+                    self.assertEqual(alternate.exists(), existing)
+                    if existing:
+                        self.assertEqual(alternate.read_bytes(), b"previous")
+                else:
+                    result, _ = self.run_with(pad, extra_env={"APS5_PAD_RECORD": alternate.name})
+                    self.assertIsNotNone(result["pad_queued_s"])
+                    self.assertEqual(alternate.read_text(encoding="utf-8"), original.decode())
+
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_RECORD": "separate.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(env["APS5_PAD_RECORD"], "separate.txt")
+        self.assertEqual((self.work / "separate.txt").read_text(encoding="utf-8"), original.decode())
+        self.assertTrue(command.read_bytes().startswith(b"APS5_PAD_TIMELINE "))
 
     def test_empty_recording_override_gets_a_fresh_default(self):
         result, env = self.run_with({"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]},
