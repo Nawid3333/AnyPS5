@@ -30,6 +30,10 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+void DescribeDrawForSkipLog(std::string text);
+std::string DrawSkipLogText();
+void LogSkippedDraw();
+unsigned long AsyncDrawWaitKinds();
 bool SkipRefusedDraws();
 void ReportRejectedDraw(std::string_view reason);
 bool AsyncDrawCompile();

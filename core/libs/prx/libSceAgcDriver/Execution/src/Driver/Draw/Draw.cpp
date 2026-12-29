@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <map>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -173,6 +174,7 @@ struct DrawTail {
     bool lookupDeferred = false;
     bool behindWait = false;
     bool synchronousCompile = false;
+    std::string skipLogText;
     bool pipelined = false;
     bool traceIndirect = false;
     std::uint64_t dumpTarget = 0;
@@ -685,7 +687,27 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         NoteResultWarning(ResultWarning::DrawSkipped);
         return drawn();
     }
-    const auto waitsForShaders = [&] { return AsyncDrawCompile() && (!drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)) || !graphics.depthTest || graphics.depthCompare == VK_COMPARE_OP_ALWAYS); };
+    const auto skipKinds = [&] {
+        unsigned long kinds = 0;
+        if (std::ranges::any_of(decode->programs, [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); })) kinds |= 1u;
+        const auto written = [&](const Graphics::ColorTarget& color) { return color.exportIndex >= graphics.blends.size() || graphics.blends[color.exportIndex].colorWriteMask != 0; };
+        if (std::ranges::none_of(graphics.colors, written)) kinds |= 2u;
+        if (graphics.renderExtent.width == graphics.renderExtent.height) kinds |= 4u;
+        if (std::ranges::any_of(graphics.blends, [](const auto& blend) { return blend.blendEnable != 0; })) kinds |= 8u;
+        if (graphics.depthTest && !graphics.depthWrite) kinds |= 16u;
+        if (graphics.stencilTest) kinds |= 32u;
+        return kinds;
+    };
+    if (AsyncDrawCompile()) {
+        std::ostringstream text;
+        text << "kinds " << skipKinds() << " render " << graphics.renderExtent.width << 'x' << graphics.renderExtent.height << " layers " << graphics.renderLayers << std::hex;
+        for (const auto& color : graphics.colors) text << " color " << color.address << std::dec << ' ' << color.extent.width << 'x' << color.extent.height << " format " << color.format << " mip " << color.mip << " slice " << color.arraySlice << " mask " << (color.exportIndex < graphics.blends.size() ? graphics.blends[color.exportIndex].colorWriteMask : 15u) << std::hex;
+        if (graphics.depth) text << " depth " << graphics.depth->address << std::dec << ' ' << graphics.depth->extent.width << 'x' << graphics.depth->extent.height << " slice " << graphics.depth->firstSlice << std::hex;
+        text << std::dec << " test " << graphics.depthTest << " compare " << graphics.depthCompare << " write " << graphics.depthWrite << " stencil " << graphics.stencilTest << " shaders" << std::hex;
+        for (const auto& program : decode->programs) text << ' ' << program.binary.codeAddress;
+        DescribeDrawForSkipLog(text.str());
+    }
+    const auto waitsForShaders = [&] { return AsyncDrawCompile() && ((AsyncDrawWaitKinds() & skipKinds()) != 0 || !drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)) || !graphics.depthTest || graphics.depthCompare == VK_COMPARE_OP_ALWAYS); };
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
         split = {targets, graphics.renderExtent.width, graphics.renderExtent.height, waitsForShaders()};
@@ -815,6 +837,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     std::optional<SynchronousDrawCompileScope> synchronous;
     if (waitsForShaders()) synchronous.emplace();
     tail.synchronousCompile = SynchronousDrawCompile();
+    if (AsyncDrawCompile()) tail.skipLogText = DrawSkipLogText();
     auto& memory = tail.memory;
     auto& linked = tail.linked;
     memory.reserve(2 * programs.size() + 32);
@@ -882,6 +905,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             auto& job = *tailHolder;
             std::optional<SynchronousDrawCompileScope> synchronousJob;
             if (job.synchronousCompile) synchronousJob.emplace();
+            DescribeDrawForSkipLog(job.skipLogText);
             const auto pickedAt = job.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PendingDrawPhases outer{};
             if (job.profile) {
@@ -902,6 +926,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 }
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
+                LogSkippedDraw();
                 NoteResultWarning(ResultWarning::DrawNotCompiled);
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
             } catch (const RefusedDraw& refused) {

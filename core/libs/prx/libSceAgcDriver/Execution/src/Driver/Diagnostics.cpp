@@ -351,6 +351,51 @@ void ReportRejectedDraw(std::string_view reason) {
     std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws rejected with: %.*s\n", static_cast<int>(line.size()), line.data());
 }
 
+namespace {
+
+struct SkipLog {
+    std::mutex mutex;
+    std::map<std::thread::id, std::string> current;
+    std::map<std::string, std::uint64_t, std::less<>> skipped;
+    std::uint64_t total = 0;
+};
+
+SkipLog& skipLog() {
+    static auto& log = *new SkipLog;
+    return log;
+}
+
+}
+
+void DescribeDrawForSkipLog(std::string text) {
+    auto& log = skipLog();
+    std::lock_guard lock(log.mutex);
+    log.current[std::this_thread::get_id()] = std::move(text);
+}
+
+std::string DrawSkipLogText() {
+    auto& log = skipLog();
+    std::lock_guard lock(log.mutex);
+    return log.current[std::this_thread::get_id()];
+}
+
+void LogSkippedDraw() {
+    auto& log = skipLog();
+    std::lock_guard lock(log.mutex);
+    ++log.total;
+    const auto& text = log.current[std::this_thread::get_id()];
+    const auto count = ++log.skipped[text];
+    if (count == 1 || count == 10 || count == 100) std::fprintf(stderr, "[skip-log] skipped %llu, this one %llu: %s\n", static_cast<unsigned long long>(log.total), static_cast<unsigned long long>(count), text.c_str());
+}
+
+unsigned long AsyncDrawWaitKinds() {
+    static const unsigned long kinds = [] {
+        const char* text = std::getenv("LAB_ASYNC_WAIT");
+        return text == nullptr ? 0ul : std::strtoul(text, nullptr, 0);
+    }();
+    return kinds;
+}
+
 bool SkipRefusedDispatches() {
     static const bool skip = std::getenv("APS5_SKIP_REFUSED_DISPATCHES") != nullptr;
     return skip;
