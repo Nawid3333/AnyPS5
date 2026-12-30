@@ -1442,7 +1442,6 @@ using TrackedDepths = std::array<float, TrackedUnits>;
 using PlaneReads = std::vector<std::pair<std::uint64_t, std::size_t>>;
 
 struct LateStore {
-    std::size_t readUnit;
     std::size_t unit;
     float depth;
 };
@@ -1464,10 +1463,11 @@ void ObservePlaneRead(std::uint64_t address, std::size_t bytes) {
     const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planeObserver->plane));
     if (address < plane || address >= plane + TrackedPlaneBytes) return;
     planeObserver->reads.emplace_back(address - plane, bytes);
-    if (!planeObserver->late.has_value()) return;
+}
+
+void ObserveSnapshotDue(std::uint64_t address) {
+    if (address != static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planeObserver->plane)) || !planeObserver->late.has_value()) return;
     const auto late = *planeObserver->late;
-    const auto awaited = plane + late.readUnit * SliceBytes;
-    if (awaited < address || awaited >= address + bytes) return;
     planeObserver->late.reset();
     StoreTrackedUnit(planeObserver->plane, late.unit, late.depth);
 }
@@ -1478,6 +1478,7 @@ public:
         planeObserver = &observer;
         observer.plane = plane;
         AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
+        AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&ObserveSnapshotDue);
         for (std::size_t unit = 0; unit < TrackedUnits; ++unit) loads.push_back(CompileLoad(device, plane, shape, 0, output, false, static_cast<std::uint32_t>(unit * 128u)));
         DrawDepth(device, Address(), TrackedExtent, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
         Require(observer.reads == PlaneReads{{0u, TrackedPlaneBytes}}, this->name + ": the first bind did not take one snapshot of the whole plane");
@@ -1486,10 +1487,11 @@ public:
         Require(!imported || AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), Address(), TrackedPlaneBytes), this->name + ": the drawn plane was not stored through a host import");
         expected.fill(DrawnDepth);
         ExpectMemory(plane, TrackedPlaneBytes, DrawnDepth, this->name + ": the drawn plane");
-        ExpectReads({}, "a bind after the drawn plane was stored");
+        ExpectNoReads("a bind after the drawn plane was stored");
     }
 
     ~TrackedPlane() {
+        AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
         AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
         planeObserver = nullptr;
     }
@@ -1504,7 +1506,7 @@ public:
         expected[unit] = depth;
     }
 
-    void StoreAtRead(const LateStore& late) {
+    void StoreDuringBind(const LateStore& late) {
         observer.late = late;
         expected[late.unit] = late.depth;
     }
@@ -1518,15 +1520,9 @@ public:
         Require(!observer.late.has_value(), name + ": the late store did not land during the bind");
     }
 
-    void ExpectReads(const std::vector<std::size_t>& units, const std::string& what) {
+    void ExpectNoReads(const std::string& what) {
         Bind();
-        PlaneReads reads;
-        if (std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr) {
-            if (!units.empty()) reads.emplace_back(0u, TrackedPlaneBytes);
-        } else {
-            for (const auto unit : units) reads.emplace_back(unit * SliceBytes, SliceBytes);
-        }
-        Require(observer.reads == reads, name + ": " + what + " made " + std::to_string(observer.reads.size()) + " reads of the plane, or read other units than the " + std::to_string(units.size()) + " written ones");
+        Require(observer.reads.empty(), name + ": " + what + " read the watched plane " + std::to_string(observer.reads.size()) + " times for its snapshot");
     }
 
     void ExpectSampled(const TrackedDepths& depths, const std::string& what) {
@@ -1573,28 +1569,27 @@ bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::
     {
         TrackedPlane plane(device, planes.At(0), output, "written units", imported);
         plane.Store(2, 0.5f);
-        plane.ExpectReads({2}, "one written unit");
+        plane.ExpectNoReads("one written unit");
         plane.ExpectMemorySampled("one written unit");
         plane.Store(1, 0.625f);
         plane.Store(3, 0.75f);
-        plane.ExpectReads({1, 3}, "two written units");
+        plane.ExpectNoReads("two written units");
         plane.ExpectMemorySampled("two written units");
-        plane.ExpectReads({}, "no written unit");
+        plane.ExpectNoReads("no written unit");
         plane.ExpectMemorySampled("no written unit");
         plane.ExpectSnapshotIsMemory();
     }
-    const std::array<std::pair<LateStore, const char*>, 3> lateStores{{
-        {{1, 1, 0.875f}, "a store before the read of its written unit"},
-        {{3, 1, 0.875f}, "a store behind the read of its written unit"},
-        {{1, 0, 0.875f}, "a store into a unit not written before"},
+    const std::array<std::pair<LateStore, const char*>, 2> lateStores{{
+        {{1, 0.875f}, "a store into a unit written before"},
+        {{0, 0.875f}, "a store into a unit not written before"},
     }};
     for (std::size_t index = 0; index < lateStores.size(); ++index) {
         const auto& [late, what] = lateStores[index];
         TrackedPlane plane(device, planes.At((index + 1u) * TrackedPlaneBytes), output, what, imported);
         plane.Store(1, 0.625f);
         plane.Store(3, 0.75f);
-        plane.StoreAtRead(late);
-        plane.ExpectReads({1, 3}, "the bind the store lands in");
+        plane.StoreDuringBind(late);
+        plane.ExpectNoReads("the bind the store lands in");
         plane.Bind();
         plane.ExpectMemorySampled("the bind after the store");
         plane.ExpectSnapshotIsMemory();
@@ -1605,7 +1600,7 @@ bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::
         AgcDriver::Graphics::NoteDepthMetadataFill(plane.Address(), TrackedPlaneBytes, Bits(0.75f));
         TrackedDepths cleared{};
         cleared.fill(0.75f);
-        plane.ExpectReads({2}, "one written unit under a pending clear");
+        plane.ExpectNoReads("one written unit under a pending clear");
         plane.ExpectSampled(cleared, "the cleared plane");
         plane.ExpectSnapshotIsMemory(cleared);
     }
