@@ -1674,7 +1674,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
     std::vector<std::byte> recycled;
+    const char* wholeReason = "not in the cache";
+    std::uint64_t wholeChanged = 0;
     if (auto it = findTexture(cache, key); it != cache.entries.end()) {
+        wholeReason = "cached with another source, size, keys or slabs";
         if (it->source != nullptr) {
             // The view follows the storage image, whatever the GPU wrote to it since; guest memory
             // written meanwhile is taken in by refreshing the image. A fast clear the image cannot
@@ -1725,12 +1728,15 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 return same;
             };
             const auto updated = [&] {
+                wholeReason = RuntimeSwitches::Set(RuntimeSwitch::NoTextureUpdate) ? "switched off" : *keys != DccKeys::Uncompressed ? "DCC keys" : it->slabs.has_value() ? "slabs" : it->committed.has_value() ? "partly committed" : generation == 0 ? "not watched" : it->generation == 0 ? "was not watched" : !it->bytes.empty() ? "small, compared by bytes" : !it->digestMemo.Digests().empty() ? "compared by digests" : Recorder::SnapshotWriteOverlaps(address, bytes) ? "GPU write pending" : "changes unknown";
                 if (RuntimeSwitches::Set(RuntimeSwitch::NoTextureUpdate) || *keys != DccKeys::Uncompressed || generation == 0 || it->generation == 0 || it->committed.has_value() || it->slabs.has_value()) return false;
                 if (!it->bytes.empty() || !it->digestMemo.Digests().empty() || Recorder::SnapshotWriteOverlaps(address, bytes)) return false;
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
                 if (GuestMemory::ChangedSince(address, bytes, it->generation, changed) == 0) return false;
                 std::uint64_t changedBytes = 0;
                 for (const auto& [begin, end] : changed) changedBytes += end - begin;
+                wholeChanged = changedBytes;
+                wholeReason = changedBytes > bytes / 2 ? "more than half changed" : "layout without updates";
                 if (changedBytes > bytes / 2 || !it->texture->Update(*context.detiler, resource, changed)) return false;
                 counters.updated.fetch_add(1, std::memory_order_relaxed);
                 counters.updatedBytes.fetch_add(changedBytes, std::memory_order_relaxed);
@@ -1815,6 +1821,9 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         } else {
             if (recycled.empty()) recycled = spareSnapshot(cache, snapshotSize);
             entry.bytes = recycled.empty() ? std::vector<std::byte>(snapshotSize) : std::move(recycled);
+        }
+        if (static std::atomic<std::uint32_t> reported{0}; snapshotSize >= (std::size_t{16} << 20u) && reported.fetch_add(1, std::memory_order_relaxed) < 600u) {
+            std::fprintf(stderr, "[texture-whole] present %llu 0x%llx %ux%u layers %u levels %u view %u..%u format %u tile %d: %llu KiB copied whole, %s, %llu KiB changed\n", static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.depthOrLastArray + 1u, resource.mipCount, resource.baseLevel, resource.lastLevel, resource.format, static_cast<int>(resource.tileMode), static_cast<unsigned long long>(snapshotSize >> 10u), wholeReason, static_cast<unsigned long long>(wholeChanged >> 10u));
         }
         const auto read = staging != nullptr ? staging->Bytes() : std::span<std::byte>(entry.bytes);
         readSnapshot(resource, *keys, entry.slabs, read);
