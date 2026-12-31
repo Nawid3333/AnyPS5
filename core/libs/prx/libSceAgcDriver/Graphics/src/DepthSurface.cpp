@@ -4763,7 +4763,67 @@ struct UnclaimedAddresses {
 
 void retire(DepthSurface& surface);
 
+using DepthFormKey = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>;
+
+struct DepthFormNote {
+    std::uint64_t made = 0u;
+    std::uint64_t freed = 0u;
+    std::uint64_t freedPresent = 0u;
+    std::uint64_t makerAddress = 0u;
+    VkExtent2D makerExtent{};
+};
+
+DepthFormKey depthFormKey(const DepthTarget& target) {
+    return {target.address, target.stencilAddress, target.extent.width, target.extent.height, target.format, target.samples, target.firstSlice};
+}
+
+std::map<DepthFormKey, DepthFormNote>& depthForms() {
+    static auto* forms = new std::map<DepthFormKey, DepthFormNote>();
+    return *forms;
+}
+
+void noteDepthFreed(const DepthTarget& freed, const DepthTarget& maker) {
+    auto& note = depthForms()[depthFormKey(freed)];
+    ++note.freed;
+    note.freedPresent = Recorder::Presents();
+    note.makerAddress = maker.address;
+    note.makerExtent = maker.extent;
+}
+
+void logDepthMade(const Context& context, const DepthTarget& target) {
+    static std::uint64_t lines = 0;
+    auto& note = depthForms()[depthFormKey(target)];
+    ++note.made;
+    ++lines;
+    if (lines > 400u && lines % 64u != 0u) return;
+    std::size_t live = 0;
+    std::size_t retired = 0;
+    std::uint64_t bytes = 0;
+    bool ended = false;
+    std::size_t others = 0;
+    for (const auto& surface : surfaces()) {
+        if (surface->context.device != context.device) continue;
+        if (!surface->active->load(std::memory_order_acquire) && sameSurface(surface->target, target)) ended = true;
+        if (surface->target.address == target.address && !sameSurface(surface->target, target)) ++others;
+        if (!surface->retired) {
+            ++live;
+            continue;
+        }
+        ++retired;
+        bytes += surface->HeldBytes();
+    }
+    char why[160];
+    if (ended) std::snprintf(why, sizeof(why), "its memory was unmapped or replaced");
+    else if (note.freed != 0u) std::snprintf(why, sizeof(why), "freed %llu times, last at present %llu when 0x%llx %ux%u was made", static_cast<unsigned long long>(note.freed), static_cast<unsigned long long>(note.freedPresent), static_cast<unsigned long long>(note.makerAddress), note.makerExtent.width, note.makerExtent.height);
+    else std::snprintf(why, sizeof(why), "%s", note.made == 1u ? "first time" : "not found");
+    std::fprintf(stderr, "[depth] made #%llu at present %llu: 0x%llx stencil 0x%llx %ux%u format %d samples %u layers %u slice %u swizzle %u, %s, %llu times: %s; %zu other forms at this address, %zu live, %zu retired with %llu MiB\n",
+        static_cast<unsigned long long>(lines), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(target.stencilAddress), target.extent.width, target.extent.height,
+        static_cast<int>(target.format), target.samples, target.layers, target.firstSlice, target.depthSwizzle, target.samples == 1u && target.layers == 1u && mirrorable(target) && (target.stencilAddress == 0u || stencilMirrorable(target)) ? "of a kept kind" : "NOT of a kept kind", static_cast<unsigned long long>(note.made), why, others, live, retired, static_cast<unsigned long long>(bytes >> 20u));
+}
+
 std::vector<const DepthSurface*> retiredToKeep(const Context& context) {
+    static const bool disabled = std::getenv("APS5_NO_KEPT_DEPTH") != nullptr;
+    if (disabled) return {};
     const auto present = Recorder::Presents();
     std::vector<const DepthSurface*> recent;
     for (const auto& surface : surfaces()) {
@@ -4784,7 +4844,7 @@ std::vector<const DepthSurface*> retiredToKeep(const Context& context) {
     return recent;
 }
 
-void releaseRetired(const Context& context) {
+void releaseRetired(const Context& context, const DepthTarget& maker) {
     auto* recorder = Recorder::Active();
     if (recorder != nullptr && recorder->Device() != context.device) return;
     auto& list = surfaces();
@@ -4797,6 +4857,7 @@ void releaseRetired(const Context& context) {
             continue;
         }
         if (!surface.retired) retire(surface);
+        noteDepthFreed(surface.target, maker);
         std::erase(drawnDepths, &surface);
         auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
@@ -6901,7 +6962,8 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
     const bool created = found == groups.end();
     if (created) {
         requirePlanesFree();
-        releaseRetired(context);
+        logDepthMade(context, target);
+        releaseRetired(context, target);
         std::vector<std::unique_ptr<DepthSurface>> owned;
         std::vector<DepthSurface*> layers;
         for (std::uint32_t layer = 0; layer < target.layers; ++layer) {
@@ -6995,7 +7057,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         creationLease = target.samples == 1u || !sampling.refusal.empty() ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
         lock.lock();
-        releaseRetired(context);
+        logDepthMade(context, target);
+        releaseRetired(context, target);
         surfacesSerial.fetch_add(1, std::memory_order_release);
         surfaces().push_back(std::make_unique<DepthSurface>(context, target, std::move(sampling)));
         ++mirrorEpoch;
