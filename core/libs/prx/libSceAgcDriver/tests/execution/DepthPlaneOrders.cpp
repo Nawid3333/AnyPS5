@@ -47,6 +47,8 @@ constexpr std::size_t StoredTexel = 5000;
 constexpr std::uint16_t Start = 3, FirstStore = 200;
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreOne{0x7e02020du, 0x7e04020cu, 0x7e0602f2u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreFour{0x7e02020du, 0x7e04020cu, 0x7e060284u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreFive{0x7e02020du, 0x7e04020cu, 0x7e060285u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreHalf{0x7e02020du, 0x7e04020cu, 0x7e0602f0u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 
 void* AllocateWatched(std::size_t bytes) {
 #ifdef _WIN32
@@ -119,18 +121,17 @@ constexpr std::array<std::string_view, 72> DepthOrders{
     "S(D2S)S",
 };
 
-constexpr std::array<std::string_view, 60> StencilOrders{
+constexpr std::array<std::string_view, 80> StencilOrders{
     "D0", "D1", "D2", "D3", "B0D0", "B0D1", "B0D3", "B3D0", "B3D1", "B3D3", "CD0", "CD1", "CD2", "CD3", "D0B0", "D0B3", "D0D0", "D0D1", "D0D2", "D0D3", "D0D4", "D0F", "D0S", "D1B0",
     "D1B3", "D1D0", "D1D1", "D1D2", "D1D3", "D1F", "D1S", "D2D0", "D2D1", "D2D2", "D2D3", "D2D4", "D2F", "D3B0", "D3B3", "D3D0", "D3D1", "D3D2", "D3D3", "D3D4", "D3F", "D3S", "D4B4",
     "D4D0", "D4D2", "D4D3", "D4D4", "FD0", "FD1", "FD2", "FD3", "SD0", "SD1", "SD2", "SD3", "S(D2S)S",
+    "D0B2", "D0B4", "D2B0", "D2B3", "D2B4", "D3B4", "D4B0", "D4B2", "D4B3", "D0D2B0", "D0D2D0", "D0D2D4", "D0D4D0", "D2D0D2", "D2D0D4", "D2D4D2", "D4D0B2", "D4D0D4", "D4D2D0", "D4D2D4",
 };
-
-constexpr std::array<std::string_view, 14> StencilOrdersWrongWithHostImports{"D0D2", "D0D4", "D1D2", "D2D0", "D2D1", "D2D3", "D2D4", "D3D2", "D3D4", "D4D0", "D4D2", "D4D3", "SD2", "S(D2S)S"};
 
 std::string Spelled(std::string_view events) {
     static const std::map<std::string_view, std::string_view> names{
         {"D0", "draw"}, {"D1", "draw with another second plane"}, {"D2", "draw of 255 rows"}, {"D3", "draw through another slice or tile mode"}, {"D4", "draw of 128 rows"},
-        {"B0", "test"}, {"B2", "test of 255 rows"}, {"B3", "test through another slice or tile mode"}, {"B4", "test of 128 rows"}, {"S", "shader store of a row"}, {"C", "CPU store of a texel"},
+        {"B0", "test"}, {"B2", "test of 255 rows"}, {"B3", "test through another slice or tile mode"}, {"B4", "test of 128 rows"}, {"T", "shader store through 128 rows"}, {"S", "shader store of a row"}, {"C", "CPU store of a texel"},
         {"F", "flush of storage images"}, {"(", "queued read begins"}, {")", "queued read ends"}};
     std::string text;
     for (std::size_t at = 0; at < events.size();) {
@@ -185,6 +186,10 @@ public:
                 storeRow();
                 for (const auto texel : row) model[texel] = stencil ? 4u : 256u;
             }
+            if (event == 'T') {
+                storeRow(true);
+                for (const auto texel : row) model[texel] = stencil ? 5u : 128u;
+            }
             if (event == 'C') {
                 plane.Set(StoredTexel, ++stored);
                 Memory::BumpCollectEpoch();
@@ -196,6 +201,7 @@ public:
         std::string wrong = endedEarly ? ", the queued read did not last until its end" : "";
         std::map<std::uint16_t, std::size_t> want;
         for (std::size_t texel = 0; texel < Texels; ++texel) if (covers(last, texel)) ++want[model[texel]];
+        if (layout == 'c') want.clear();
         for (const auto& [content, texels] : want) {
             const auto samples = draw(last, content, false);
             if (samples != texels) wrong += ", " + std::to_string(samples) + " of " + std::to_string(texels) + " samples of value " + std::to_string(content) + " pass";
@@ -221,7 +227,7 @@ private:
             surface = {stencil ? own : plane.Address(), stencil ? plane.Address() : own, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, Swizzle};
             if (layout == 'n' || layout == 'u') surface = {plane.Address(), 0, 0, false, layout == 'u' ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT, 0, 0, Swizzle};
             if (layout == 'g') surface.gcnTileMode = index == 3u ? TextureTileMode::kGcnDepth2D256 : TextureTileMode::kGcnDepth2D64;
-            else surface.slice = index == 3u ? 2u : layout == 'n' || layout == 'u' ? 0u : static_cast<std::uint32_t>(layout - '0');
+            else surface.slice = index == 3u ? 2u : layout == 'n' || layout == 'u' || layout == 'c' ? 0u : static_cast<std::uint32_t>(layout - '0');
         }
         Memory::BumpCollectEpoch();
     }
@@ -236,11 +242,12 @@ private:
         return Draw(device, shaders, surfaces[index], options, extent, std::span(pixels).first(static_cast<std::size_t>(extent.width) * extent.height * 4u));
     }
 
-    void storeRow() {
-        const auto& code = stencil ? StoreFour : StoreOne;
+    void storeRow(bool half = false) {
+        const auto& code = half ? stencil ? StoreFive : StoreHalf : stencil ? StoreFour : StoreOne;
+        const std::uint32_t lastRow = half ? 127u : 255u;
         const auto address = plane.Address();
         std::vector<std::uint32_t> userData(16, 0u);
-        const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | ((stencil ? 5u : layout == 'u' ? 7u : 22u) << 20u) | ((255u & 3u) << 30u), (255u >> 2u) | (255u << 14u), 0xfacu | (Swizzle << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
+        const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | ((stencil ? 5u : layout == 'u' ? 7u : 22u) << 20u) | ((255u & 3u) << 30u), (255u >> 2u) | (lastRow << 14u), 0xfacu | (Swizzle << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
         std::copy(texture.begin(), texture.end(), userData.begin() + 4);
         const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
         const ShaderRecompiler::ShaderComputeStageInfo compute{{RowTexels, 1, 1}, 0, {false, false, false}, false, 1};
@@ -276,16 +283,21 @@ private:
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        const bool imports = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment != 0u;
+        const std::vector<std::string_view> chosen(argv + 1, argv + argc);
         std::string failures;
-        for (const std::string_view plane : {"d0", "d1", "dg", "dn", "du", "s0", "s1"}) {
+        for (const std::string_view plane : {"d0", "d1", "dg", "dn", "du", "s0", "s1", "sg", "dc"}) {
+            if (chosen.empty() && (plane == "sg" || plane == "dc")) continue;
             Runner runner(*device, plane[0] == 's', plane[1]);
+            for (const auto order : chosen) {
+                const auto wrong = runner.Run(order);
+                std::cout << "ORDER " << plane[0] << ' ' << plane[1] << ' ' << order << " | " << (wrong.empty() ? "right" : wrong) << std::endl;
+            }
+            if (!chosen.empty()) continue;
             for (const auto order : plane[0] == 's' ? std::span<const std::string_view>(StencilOrders) : std::span<const std::string_view>(DepthOrders)) {
-                if (imports && plane[0] == 's' && std::ranges::find(StencilOrdersWrongWithHostImports, order) != StencilOrdersWrongWithHostImports.end()) continue;
                 if (const auto wrong = runner.Run(order); !wrong.empty()) failures += "\n  " + std::string(plane) + ' ' + std::string(order) + " (" + Spelled(order) + ")" + wrong;
             }
         }
