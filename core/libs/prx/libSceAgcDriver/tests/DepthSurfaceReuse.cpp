@@ -73,6 +73,7 @@ THandle newHandle() {
     return reinterpret_cast<THandle>(nextHandle += 0x10);
 }
 
+VkDeviceSize requiredImageBytes = 65536;
 VkFormat lastImageFormat = VK_FORMAT_UNDEFINED;
 std::vector<VkImage> createdImages;
 std::vector<std::tuple<VkImage, VkImage, VkImageAspectFlags>> imageCopies;
@@ -111,11 +112,11 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* in
 }
 
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* requirements) {
-    *requirements = {65536, 65536, 1};
+    *requirements = {requiredImageBytes, 65536, 1};
 }
 
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements2(VkDevice, const VkImageMemoryRequirementsInfo2*, VkMemoryRequirements2* requirements) {
-    requirements->memoryRequirements = {65536, 65536, 1};
+    requirements->memoryRequirements = {requiredImageBytes, 65536, 1};
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL allocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* memory) {
@@ -2328,8 +2329,42 @@ void TestRetireStaleSurfaceWithoutWrittenUnits(const Context& context) {
     stencil.Write(100);
     const auto view = lookup(storageContext, {depth.Address(), FormatR32Float, 256, 512, TileDepth64KB, Type2D, 0, 0, 1, 1});
     Require(view == nullptr, "a view the depth surface cannot serve over memory the guest overwrote must be read as reused memory");
+    for (int present = 0; present < 2; ++present) Recorder::CountPresent();
     DepthSurfaceView(storageContext, {depth.Address() + 0x4000000u, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     Require(std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(), "a stale depth surface whose guest memory was overwritten must be retired and its image freed");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestRetiredSurfaceKept(const Context& context) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::size_t surfaces = 5;
+    const auto bytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    GuestBlock block(surfaces * bytes);
+    auto storageContext = context;
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    const auto bind = [&](std::size_t index) {
+        DepthTarget target{block.Address() + index * bytes, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+        DepthSurfaceView(storageContext, target);
+    };
+    const auto destroyed = [](VkImage image) { return std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(); };
+    requiredImageBytes = DepthPlaneCopyBudget(storageContext) / 3u;
+    std::vector<VkImage> images;
+    for (std::size_t index = 0; index + 1u < surfaces; ++index) {
+        bind(index);
+        images.push_back(lastImage);
+    }
+    for (std::size_t index = 0; index + 1u < surfaces; ++index) RetireDepthSurfaces(context.device, block.Address() + index * bytes, bytes);
+    bind(surfaces - 1u);
+    requiredImageBytes = 65536;
+    Require(destroyed(images.front()), "retired depth surfaces beyond the budget must free their images, the longest retired first");
+    Require(std::none_of(images.begin() + 1, images.end(), destroyed), "a depth surface retired in this frame must keep its image while the budget has room");
+    const auto last = lastImage;
+    bind(1);
+    Require(lastImage == last, "binding a kept depth surface again must not create an image");
     ClearDepthSurfaces(context.device);
 }
 
@@ -2876,6 +2911,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
+    TestRetiredSurfaceKept(context);
     TestSupersededDepthReturnsItsBuffers(context);
     TestUnmappedStalePlaneFlush(context);
     for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) TestReadOnlyStalePlaneFlush(context, format);

@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1140,6 +1141,7 @@ public:
                 allocation.allocationSize = requirements.size;
                 allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 memory = AllocateImageMemory(context, allocation, requirements.memoryTypeBits, "vkAllocateMemory depth target");
+                imageBytes = requirements.size;
                 Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory depth");
                 if (target.samples != 1u || arrayLayers != 1u) owned = std::make_shared<OwnedImage>(this->context, image, memory);
             }
@@ -1829,11 +1831,23 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    std::uint64_t retiredPresent = 0u;
+    std::uint64_t retiredUse = 0u;
     std::optional<RenderedSampleLocations> rendered;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
     std::uint64_t replacementDepthGeneration = 0;
     std::uint64_t replacementStencilGeneration = 0;
+
+    std::uint64_t HeldBytes() const {
+        std::uint64_t bytes = (depthUpload != nullptr ? 2u : 1u) * imageBytes + stencilCopy.imageBytes + (stencilCopy.staging != nullptr ? stencilCopy.staging->Size() : 0u);
+        for (const auto* plane : {&depthPlane, &stencilPlane, &mirrorPlane, &stencilMirror}) {
+            if (plane->storage != nullptr) bytes += plane->storage->HeldBytes();
+            if (plane->staging != nullptr) bytes += plane->staging->Size();
+            if (plane->conversion != nullptr) bytes += plane->conversion->Size();
+        }
+        return bytes;
+    }
 
     std::uint64_t DepthEnd() const { return target.address + depthBytes(); }
 
@@ -2788,6 +2802,7 @@ public:
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize imageBytes = 0u;
     std::shared_ptr<std::atomic<bool>> active = std::make_shared<std::atomic<bool>>(true);
     bool sampleable = true;
     bool samplingActive = false;
@@ -2965,6 +2980,7 @@ private:
     struct StencilCopy {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize imageBytes = 0u;
         std::unique_ptr<DeviceBuffer> staging;
         std::map<std::array<std::uint32_t, 13>, std::shared_ptr<Texture>> textures;
         std::uint64_t written = 0;
@@ -3296,6 +3312,7 @@ private:
                 allocation.allocationSize = requirements.size;
                 allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 stencilCopy.memory = AllocateImageMemory(context, allocation, requirements.memoryTypeBits, "vkAllocateMemory stencil copy");
+                stencilCopy.imageBytes = requirements.size;
                 Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, stencilCopy.image, stencilCopy.memory, 0), "vkBindImageMemory stencil copy");
                 stencilCopy.staging = std::make_unique<DeviceBuffer>(context, static_cast<std::size_t>(target.extent.width) * target.extent.height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             } catch (...) {
@@ -4746,14 +4763,36 @@ struct UnclaimedAddresses {
 
 void retire(DepthSurface& surface);
 
+std::vector<const DepthSurface*> retiredToKeep(const Context& context) {
+    const auto present = Recorder::Presents();
+    std::vector<const DepthSurface*> recent;
+    for (const auto& surface : surfaces()) {
+        if (!surface->retired || surface->context.device != context.device || surface->target.samples != 1u || surface->owned != nullptr || !surface->active->load(std::memory_order_acquire)) continue;
+        if (!mirrorable(surface->target) || (surface->target.stencilAddress != 0u && !stencilMirrorable(surface->target))) continue;
+        if (surface->retiredPresent + 1u >= present) recent.push_back(surface.get());
+    }
+    if (recent.empty()) return recent;
+    std::ranges::sort(recent, std::greater<>{}, &DepthSurface::retiredUse);
+    const auto budget = depthPlaneCopyBudget(context, present);
+    auto held = DepthPlaneCopyBytes();
+    std::size_t kept = 0;
+    for (; kept < recent.size(); ++kept) {
+        held += recent[kept]->HeldBytes();
+        if (held > budget) break;
+    }
+    recent.resize(kept);
+    return recent;
+}
+
 void releaseRetired(const Context& context) {
     auto* recorder = Recorder::Active();
     if (recorder != nullptr && recorder->Device() != context.device) return;
     auto& list = surfaces();
+    const auto keep = retiredToKeep(context);
     for (auto it = list.begin(); it != list.end();) {
         auto& surface = **it;
         const bool nativeReleased = surface.target.samples != 1u && !surface.active->load(std::memory_order_acquire) && !surface.hostWritten->load(std::memory_order_acquire);
-        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere()) {
+        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || std::ranges::find(keep, &surface) != keep.end()) {
             ++it;
             continue;
         }
@@ -6147,7 +6186,11 @@ void retireDepth(DepthSurface& surface) {
 }
 
 void retire(DepthSurface& surface) {
-    if (!surface.retired) surfacesSerial.fetch_add(1, std::memory_order_release);
+    if (!surface.retired) {
+        surfacesSerial.fetch_add(1, std::memory_order_release);
+        surface.retiredPresent = Recorder::Presents();
+        surface.retiredUse = ++planeCopyClock();
+    }
     surface.retired = true;
     surface.depthUnstored = false;
     surface.stencilUnstored = false;
