@@ -1612,6 +1612,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             clearThroughKeys = true;
         }
     }
+    if (source != nullptr && resource.dccAddress != 0 && source->Descriptor().dccAddress == resource.dccAddress && source->ClearedByGpu(keys.has_value() ? *keys : scanKeys())) source.reset();
     if (source != nullptr && resource.dccAddress != 0 && (keys.has_value() ? *keys : scanKeys()) == DccKeys::ClearSingle) source.reset();
     if (source != nullptr && resource.dccAddress != 0 && source->Descriptor().dccAddress != resource.dccAddress && (keys.has_value() ? IsDccClear(*keys) : IsDccClear(scanKeys()))) source.reset();
 

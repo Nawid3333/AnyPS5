@@ -671,6 +671,7 @@ public:
     DccKeyProof& KeyProof() const { return keyProof; }
     DccRangeProof& TargetKeyProof() const { return targetKeyProof; }
     DccKeys ProvedKeys() const;
+    bool ClearedByGpu(DccKeys keys) const;
     bool ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) const;
     std::array<std::pair<std::uint64_t, std::uint64_t>, 2> KeySpansServing(std::uint64_t dccAddress) const;
     // Brings the image up to date with guest memory before another use; returns whether its content
@@ -1052,6 +1053,7 @@ private:
     // DCC keys the image content was uploaded under: a fast-cleared surface starts as its clear value.
     DccKeys uploadedKeys = DccKeys::Uncompressed;
     mutable DccKeys filledKeys = DccKeys::Uncompressed;
+    mutable std::uint64_t uploadedKeysGeneration = 0;
     bool holdsClearFill = false;
     mutable DccKeyProof keyProof;
     mutable DccRangeProof targetKeyProof;

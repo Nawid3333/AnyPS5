@@ -563,13 +563,15 @@ DccKeys htileSampleKeys(HtileSample htile) {
     return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
 }
 
-DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile) {
+DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile, bool* uniform = nullptr) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     if (htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
-    if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
+    const auto known = WaitForKeyWriters(resource, guestBytes);
+    if (known.has_value()) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
+    if (uniform != nullptr) *uniform = !known.has_value() && keys != DccKeys::Mixed && keys != DccKeys::Unreadable;
     if (keys == DccKeys::Uncompressed || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
     RequireConvertedDccClearEncodable(resource.format, keys);
     std::byte probe[16]{};
@@ -821,7 +823,8 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         return proof.keys;
     }
     bool memoized = false;
-    const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown);
+    bool uniform = false;
+    const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown, &uniform);
     bool stable = collected != 0 && !memoized;
     if (stable) {
         // After the scan: a write noted since the collect is stamped above it anyway; one noted
@@ -835,7 +838,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
             stable = !Recorder::SnapshotWriteOverlaps(resource.dccAddress, count);
         }
     }
-    proof = stable ? DccKeyProof{keys, collected} : memoized && collected != 0 ? PendingKeyProof(resource, guestBytes, keys) : DccKeyProof{};
+    proof = stable ? DccKeyProof{keys, collected, 0, 0, uniform} : memoized && collected != 0 ? PendingKeyProof(resource, guestBytes, keys) : DccKeyProof{};
     counters.scanned.fetch_add(1, std::memory_order_relaxed);
     if (!stable) counters.unstable.fetch_add(1, std::memory_order_relaxed);
     return keys;

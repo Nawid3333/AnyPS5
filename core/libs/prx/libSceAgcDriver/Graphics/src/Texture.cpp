@@ -3779,6 +3779,7 @@ DccKeys StorageTexture::ProvedKeys() const {
     if (descriptor.dccAddress != 0 && uploadedKeys == DccKeys::Uncompressed) keys = WaitForKeyWriters(descriptor, guestBytes);
     if (keys.has_value()) keyProof = PendingKeyProof(descriptor, guestBytes, *keys);
     else keys = ProvedClearKeys(descriptor, guestBytes, keyProof);
+    if (const auto uniform = keyProof.UniformGeneration(); uniform != 0 && *keys == uploadedKeys) uploadedKeysGeneration = uniform;
     if (IsDccClear(filledKeys) && *keys != filledKeys && !anyLayerPending()) filledKeys = DccKeys::Uncompressed;
     return *keys;
 }
@@ -3915,6 +3916,11 @@ bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) con
         return ProvedClearKeys(named, guestBytes, slot->proof);
     };
     return KeysServeSurface(descriptor.dccAddress, uploadedKeys, filledKeys, dccAddress, readFollowed, readNamed);
+}
+
+bool StorageTexture::ClearedByGpu(DccKeys keys) const {
+    return GuestMemory::GpuMutex().HeldByThisThread() && IsDccClear(keys) && keys != uploadedKeys && uploadedKeysGeneration != 0 &&
+        GuestMemory::UnchangedSinceCollected(descriptor.dccAddress, DccKeyBytes(guestBytes), uploadedKeysGeneration);
 }
 
 std::array<std::pair<std::uint64_t, std::uint64_t>, 2> StorageTexture::KeySpansServing(std::uint64_t dccAddress) const {
@@ -4536,6 +4542,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         refreshGeneration();
     };
     uploadedKeys = ProvedClearKeys(descriptor, guestBytes, keyProof);
+    uploadedKeysGeneration = keyProof.UniformGeneration();
     filledKeys = DccKeys::Uncompressed;
     std::vector<ImportSegment> singleSegments;
     const auto expandsOnGpu = [&] {
@@ -9193,6 +9200,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         releaseUnheldOriginal();
     }
     uploadedKeys = DccKeys::Uncompressed;
+    uploadedKeysGeneration = ProvedClearKeys(descriptor, guestBytes, keyProof) == uploadedKeys ? keyProof.UniformGeneration() : 0;
     if (layer != WholeImage && trackedLayers > 1) {
         // The cleared layer's units alone: their stamps above lie below this generation, the other
         // units keep theirs (their pages are consumed by their own collects).
