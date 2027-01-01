@@ -250,15 +250,14 @@ def pairs_of(first, second):
 
 
 def same_area(entry, other):
-    named = {area["area"]: area for area in reversed(other["areas"]) if area["area"] != "memory"}
-    plain = [area for area in other["areas"] if area["area"] == "memory"]
+    waiting = {}
+    for area in other["areas"]:
+        waiting.setdefault(area["area"], []).append(area)
     for area in entry["areas"]:
-        if area["area"] != "memory":
-            yield area, named.pop(area["area"], None)
-        else:
-            yield area, plain.pop(0) if plain else None
-    for area in [*named.values(), *plain]:
-        yield None, area
+        twins = waiting.get(area["area"])
+        yield area, twins.pop(0) if twins else None
+    for twins in waiting.values():
+        yield from ((None, area) for area in twins)
 
 
 def contrast(area, other, large=1024, smallest=1e-30):

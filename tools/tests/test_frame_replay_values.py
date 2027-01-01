@@ -131,7 +131,11 @@ class FrameReplayValuesTests(unittest.TestCase):
     def test_areas_without_a_partner_are_compared_with_nothing(self):
         memory = {"area": "memory", "format": "unknown", "address": 0, "words": 4096, "zero": 0.0}
         pairs = list(values.same_area({"areas": [color(), memory]}, {"areas": [memory, memory, color() | {"area": "depth"}]}))
-        self.assertEqual([(one and one["area"], two and two["area"]) for one, two in pairs], [("color 0", None), ("memory", "memory"), (None, "depth"), (None, "memory")])
+        self.assertEqual([(one and one["area"], two and two["area"]) for one, two in pairs], [("color 0", None), ("memory", "memory"), (None, "memory"), (None, "depth")])
+
+    def test_areas_of_one_name_are_paired_one_by_one(self):
+        pairs = list(values.same_area({"areas": [color(words=9), color(words=5), color(words=2)]}, {"areas": [color(words=8), color(words=4)]}))
+        self.assertEqual([(one["words"], two and two["words"]) for one, two in pairs], [(9, 8), (5, 4), (2, None)])
 
     def test_compare_reads_only_records(self):
         with tempfile.TemporaryDirectory() as folder:
