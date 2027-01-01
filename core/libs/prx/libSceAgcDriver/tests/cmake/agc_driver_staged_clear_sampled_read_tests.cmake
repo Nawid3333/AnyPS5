@@ -1,3 +1,13 @@
 if(BUILD_TESTING)
     agc_add_draw_pipeline_test(agc_driver_staged_clear_sampled_read)
+    foreach(mode IN ITEMS "imports" "copies|APS5_NO_HOST_IMPORT=1")
+        string(REPLACE "|" ";" environment "${mode}")
+        list(POP_FRONT environment name)
+        add_test(NAME agc_driver_gpu_clear_sampled_read_${name} COMMAND agc_driver_staged_clear_sampled_read_tests --gpu-clears)
+        set_tests_properties(agc_driver_gpu_clear_sampled_read_${name} PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;${environment}" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_driver_gpu_clear_sampled_read_${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
