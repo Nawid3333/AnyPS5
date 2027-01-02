@@ -668,6 +668,7 @@ struct DirectMemoryState {
     std::vector<bool> physicalUsed = std::vector<bool>(DIRECT_MEMORY_SIZE / PS5_PAGE_SIZE);
 #endif
     std::map<std::uint64_t, PhysicalSpan> physicalSpans;
+    std::atomic<bool> mappedTwice{false};
     std::mutex directLock;
     std::map<std::uint64_t, PhysicalBlock> physBlocks;
     std::map<std::uint64_t, PhysicalPage> physPages;
@@ -751,6 +752,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t b
             if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
             auto& bases = span->second.bases;
             bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
+            if (bases.size() > 1) MemoryState().mappedTwice.store(true, std::memory_order_release);
             cursor = span->second.end;
         }
     } catch (...) {
@@ -3012,6 +3014,7 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
 }
 
 std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    if (!MemoryState().mappedTwice.load(std::memory_order_acquire)) return 0;
     const auto end = address + bytes;
     std::size_t count = 0;
     std::lock_guard lock(g_directLock);

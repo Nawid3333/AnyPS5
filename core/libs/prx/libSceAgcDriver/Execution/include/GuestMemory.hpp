@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_GUESTMEMORY_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libkernel/include/DirectMemoryAlias.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -216,6 +217,7 @@ private:
     bool previous;
 };
 bool AliasTracking();
+std::vector<DirectMemoryAlias> OtherAddresses(std::uint64_t address, std::size_t bytes);
 void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 void CollectWatchedParts(std::uint64_t address, std::size_t bytes);
 bool CpuStoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
