@@ -224,7 +224,10 @@ bool IsNullSampledTextureResource(std::span<const std::uint32_t> words) {
 void ClearIgnoredTextureFields(std::span<std::uint32_t, 8> words) {
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
     const auto format = (words[1] >> 20u) & 0x1ffu;
-    if (ShaderRecompiler::GcnGuestShaders() || (typeRaw != 8u && typeRaw != 9u) || ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format))) return;
+    if (ShaderRecompiler::GcnGuestShaders()) return;
+    const bool multisampledDepth = typeRaw == 14u && ((words[3] >> 20u) & 0x1fu) == 24u && (format == 7u || format == 22u);
+    if (!multisampledDepth) words[6] &= ~(1u << 10u);
+    if ((typeRaw != 8u && typeRaw != 9u) || ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format))) return;
     words[4] &= ~(0x1fffu << 16u);
     if (typeRaw != 8u) return;
     words[2] &= ~(0x3fffu << 14u);
@@ -271,7 +274,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const auto prtDefColor = ((words[5] >> 26u) & 0x1u) != 0;
 
     const auto mipStatsCntId = words[6] & 0xffu;
-    const auto iterate256 = ((words[6] >> 10u) & 0x1u) != 0 && typeRaw == 14u && tileModeRaw == 24u && (format == 7u || format == 22u);
+    const auto iterate256 = ((words[6] >> 10u) & 0x1u) != 0;
     const auto maxUncompBlkSize = (words[6] >> 15u) & 0x3u;
     const auto maxCompBlkSize = (words[6] >> 17u) & 0x3u;
     const auto metaPipeAligned = ((words[6] >> 19u) & 0x1u) != 0;

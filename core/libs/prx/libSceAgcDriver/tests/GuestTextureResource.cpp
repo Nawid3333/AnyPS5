@@ -835,10 +835,13 @@ void RunGuestTextureResourceTests() {
 
     const auto requireIterate256Ignored = [&](Fields fields) {
         fields.msaaDepth = true;
-        const auto set = DecodeTextureResource(pack(fields));
+        const auto setWords = pack(fields);
         fields.msaaDepth = false;
-        const auto clear = DecodeTextureResource(pack(fields));
+        const auto clearWords = pack(fields);
+        const auto set = DecodeTextureResource(setWords);
+        const auto clear = DecodeTextureResource(clearWords);
         Require(!set.iterate256 && set.baseAddress == clear.baseAddress && set.format == clear.format && set.dimension == clear.dimension && set.tileMode == clear.tileMode && set.samples == clear.samples && set.dccAddress == clear.dccAddress, "ITERATE_256 changed a surface that is not multisampled depth");
+        Require(SampledTexturesShareEntry(setWords, clearWords), "T#s differing only in the ignored ITERATE_256 must share a sampled texture entry");
     };
     for (const auto format : {7u, 22u}) {
         for (const auto log2 : {1u, 2u, 3u}) {
@@ -851,6 +854,9 @@ void RunGuestTextureResourceTests() {
             nativeDepth.msaaDepth = true;
             const auto decoded = DecodeTextureResource(pack(nativeDepth));
             Require(decoded.iterate256 && decoded.samples == (1u << log2) && decoded.tileMode == TextureTileMode::kZ64KBX && decoded.format == format, "a native multisampled depth descriptor lost ITERATE_256 or its identity");
+            auto otherLayout = nativeDepth;
+            otherLayout.msaaDepth = false;
+            Require(!SampledTexturesShareEntry(pack(nativeDepth), pack(otherLayout)), "multisampled depth T#s with different ITERATE_256 must not share a sampled texture entry");
             Require(decoded.mipCount == 1 && decoded.allocatedMipCount == 1 && decoded.baseLevel == 0 && decoded.lastLevel == 0, "native multisampled depth retained sample counts as mip levels");
             auto wrongTile = nativeDepth;
             wrongTile.tileModeRaw = 27;
