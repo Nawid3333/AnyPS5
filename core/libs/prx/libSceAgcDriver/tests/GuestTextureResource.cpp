@@ -828,6 +828,13 @@ void RunGuestTextureResourceTests() {
     multisampledArray.typeRaw = 15;
     rejectFields(multisampledArray, "unsupported image type");
 
+    const auto requireIterate256Ignored = [&](Fields fields) {
+        fields.msaaDepth = true;
+        const auto set = DecodeTextureResource(pack(fields));
+        fields.msaaDepth = false;
+        const auto clear = DecodeTextureResource(pack(fields));
+        Require(!set.iterate256 && set.baseAddress == clear.baseAddress && set.format == clear.format && set.dimension == clear.dimension && set.tileMode == clear.tileMode && set.samples == clear.samples && set.dccAddress == clear.dccAddress, "ITERATE_256 changed a surface that is not multisampled depth");
+    };
     for (const auto format : {7u, 22u}) {
         for (const auto log2 : {1u, 2u, 3u}) {
             auto nativeDepth = base;
@@ -842,15 +849,20 @@ void RunGuestTextureResourceTests() {
             Require(decoded.mipCount == 1 && decoded.allocatedMipCount == 1 && decoded.baseLevel == 0 && decoded.lastLevel == 0, "native multisampled depth retained sample counts as mip levels");
             auto wrongTile = nativeDepth;
             wrongTile.tileModeRaw = 27;
-            rejectFields(wrongTile, "ITERATE_256");
+            requireIterate256Ignored(wrongTile);
             auto wrongFormat = nativeDepth;
             wrongFormat.format = 56;
-            rejectFields(wrongFormat, "ITERATE_256");
+            requireIterate256Ignored(wrongFormat);
             auto wrongType = nativeDepth;
             wrongType.typeRaw = 9;
-            rejectFields(wrongType, "ITERATE_256");
+            requireIterate256Ignored(wrongType);
+            wrongType.typeRaw = 13;
+            requireIterate256Ignored(wrongType);
+            wrongType.metaCompress = wrongType.metaPipeAligned = true;
+            wrongType.metaAddr = 0x1000;
+            requireIterate256Ignored(wrongType);
             wrongType.typeRaw = 15;
-            rejectFields(wrongType, "ITERATE_256");
+            rejectFields(wrongType, "unsupported image type");
             auto mismatchedSamples = nativeDepth;
             mismatchedSamples.maxMip = log2 - 1u;
             rejectFields(mismatchedSamples, "same sample count");
@@ -974,7 +986,7 @@ void RunGuestTextureResourceTests() {
 
     Fields badMsaa = base;
     badMsaa.msaaDepth = true;
-    rejectFields(badMsaa, "ITERATE_256");
+    requireIterate256Ignored(badMsaa);
 
     Fields blockSize = base;
     blockSize.maxUncompBlkSize = 1;
