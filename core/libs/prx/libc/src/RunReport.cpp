@@ -422,7 +422,7 @@ std::optional<std::string> StopText(std::string_view text, const HostIdentifiers
     text = text.substr(0, text.find_first_of("\r\n"));
     HostIdentifiers spaced;
     std::ranges::copy_if(host.words, std::back_inserter(spaced.words), [](const std::string& word) { return word.find(' ') != std::string::npos; });
-    if (!ValidUtf8(text, characters) || NamesHost(text, spaced)) return std::nullopt;
+    if (!ValidUtf8(text, characters) || NamesHost(text, spaced) || text.find("\"@") != std::string_view::npos) return std::nullopt;
     std::string result;
     for (bool last = false; !last;) {
         const auto word = text.substr(0, text.find(' '));

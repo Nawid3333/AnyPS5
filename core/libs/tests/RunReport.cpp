@@ -188,6 +188,7 @@ void StopTextTest() {
         {"\nonly a second line", unnamed},
         {"bad utf8 \xc3\x28", unnamed},
         {"saved by Ann Canary", unnamed},
+        {"mail \"Alice Smith\"@example.com failed", unnamed},
         {word + word + word + "saved by Ann Canary", unnamed},
     };
     for (const auto& [text, expected] : cases) {
