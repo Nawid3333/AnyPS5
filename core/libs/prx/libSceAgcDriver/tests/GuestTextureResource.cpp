@@ -177,6 +177,11 @@ static void RunR128TextureTests() {
     const auto pitchedView = DecodeTextureResource(pitched);
     Require(pitchedView.baseAddress == view.baseAddress && pitchedView.width == view.width && pitchedView.height == view.height && pitchedView.baseLevel == view.baseLevel && pitchedView.lastLevel == view.lastLevel && pitchedView.mipCount == view.mipCount && pitchedView.allocatedMipCount == view.allocatedMipCount,
         "ARRAY_PITCH 1 on the streamed 2D T# must still read as its 512x512 chain of resident levels, since only 3D images read ARRAY_PITCH, got " + std::to_string(pitchedView.width) + "x" + std::to_string(pitchedView.height) + " of " + std::to_string(pitchedView.mipCount));
+    auto iterated = streamed;
+    iterated[6] = 1u << 10u;
+    const auto iteratedView = DecodeTextureResource(iterated);
+    Require(!iteratedView.iterate256 && iteratedView.baseAddress == view.baseAddress && iteratedView.width == view.width && iteratedView.height == view.height && iteratedView.baseLevel == view.baseLevel && iteratedView.lastLevel == view.lastLevel && iteratedView.mipCount == view.mipCount && iteratedView.allocatedMipCount == view.allocatedMipCount,
+        "ITERATE_256 on the streamed 2D T# must still read as its 512x512 chain of resident levels, got " + std::to_string(iteratedView.width) + "x" + std::to_string(iteratedView.height) + " of " + std::to_string(iteratedView.mipCount));
     auto chainWords = streamed;
     chainWords[3] &= ~(0xfu << 12u);
     chainWords[5] = 11u << 4u;

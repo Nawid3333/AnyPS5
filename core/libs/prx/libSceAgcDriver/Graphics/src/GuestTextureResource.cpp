@@ -107,8 +107,8 @@ TextureDimension resolveDimension(std::uint32_t raw) {
     }
 }
 
-bool ZeroTailOutsideArrayPitch(std::span<const std::uint32_t> words) {
-    return words[4] == 0u && (words[5] & ~0xfu) == 0u && words[6] == 0u && words[7] == 0u;
+bool ZeroTailOutsideIgnoredFields(std::span<const std::uint32_t> words) {
+    return words[4] == 0u && (words[5] & ~0xfu) == 0u && (words[6] & ~(1u << 10u)) == 0u && words[7] == 0u;
 }
 
 bool SameLevels(const TileMipLayout& a, const TileMipLayout& b) {
@@ -166,7 +166,7 @@ std::optional<std::array<std::uint32_t, 8>> LevelPastLastMipWords(std::span<cons
     own.baseLevel = own.lastLevel = 0u;
     const auto chained = ComputeMipLayout(surface.tileMode, surface.format, surface.width, surface.height, level + 1u).at(level);
     const auto alone = DescribeSurface(own);
-    if (chained.tail && (surface.mipCount > 1u || ZeroTailOutsideArrayPitch(words))) return std::nullopt;
+    if (chained.tail && (surface.mipCount > 1u || ZeroTailOutsideIgnoredFields(words))) return std::nullopt;
     if (chained.blocksPerRow != alone.mips.front().blocksPerRow) return std::nullopt;
     if (alone.layers > 1u && alone.layerBytes != DescribeSurface(surface).layerBytes) return std::nullopt;
     std::array<std::uint32_t, 8> viewed{};
@@ -429,7 +429,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     result.linearPitch = linearPitch;
     if (baseLevel > maxMip) {
         const bool fits = LevelsFitAllocation(result, lastLevel + 1u);
-        if (!fits && ZeroTailOutsideArrayPitch(words)) {
+        if (!fits && ZeroTailOutsideIgnoredFields(words)) {
             if (const auto resident = R128ResidentLevelWords(words)) return DecodeTextureResource(*resident);
         }
         if (!fits) {
