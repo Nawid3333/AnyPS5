@@ -39,6 +39,7 @@ extern "C" void LibcRunReportQuitRequested_nid_no_patch(bool windowClosed) noexc
 extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept;
 extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept;
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept;
+extern "C" void LibcRunReportGpuBusy_nid_no_patch(double milliseconds) noexcept;
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept;
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept;
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept;
@@ -158,6 +159,7 @@ struct Observations {
     std::int64_t framesPresented = 0;
     std::optional<double> averageFps, fpsWindowSeconds;
     std::optional<FrameTimes> frameMs;
+    std::optional<FrameTimes> gpuBusyMs;
     std::optional<double> longestFrameMs;
     std::int64_t shadersCompiled = 0, shadersFailed = 0;
     std::optional<std::int64_t> cacheHits;
@@ -326,6 +328,7 @@ public:
     void NoteQuitRequested(bool windowClosed) noexcept;
     void NoteMilestone(int milestone);
     void NoteFramePresented();
+    void NoteGpuBusy(double milliseconds);
     std::vector<double> FrameTimesMilliseconds() const;
     void NotePadInput(std::string_view text);
     std::string PadInput(bool* truncated = nullptr) const;
@@ -370,6 +373,7 @@ private:
     std::atomic<std::int64_t> frames{0};
     mutable std::mutex frameMutex;
     FixedRing<double, FrameTimeWindow> frameTimes;
+    FixedRing<double, FrameTimeWindow> gpuBusyTimes;
     std::atomic<std::int64_t> firstFrameNanos{-1};
     std::atomic<std::int64_t> lastFrameNanos{-1};
     std::int64_t longestFrameNanos = -1;

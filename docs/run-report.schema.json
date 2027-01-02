@@ -85,6 +85,16 @@
             "p99": { "type": "number", "minimum": 0, "maximum": 1000000000 }
           }
         },
+        "gpuBusyMs": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["p50", "p90", "p99"],
+          "properties": {
+            "p50": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+            "p90": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+            "p99": { "type": "number", "minimum": 0, "maximum": 1000000000 }
+          }
+        },
         "longestFrameMs": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000000 },
         "redZone": {
           "type": ["object", "null"],

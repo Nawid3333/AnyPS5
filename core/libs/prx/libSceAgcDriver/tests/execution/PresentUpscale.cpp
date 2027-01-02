@@ -14,6 +14,7 @@
 #include <windows.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -290,15 +291,20 @@ void presentWithPlane(const AgcDriver::PresentationWindow& window) {
     VulkanDevice device(&window);
     const auto upscaled = VulkanDevice::UpscaledPresents();
     const auto planes = VulkanDevice::PresentCounts().planes;
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        Require(device.PresentDisplayBuffer(main, &plane), "FSR with an overlay plane: the present was not submitted");
-        device.FinishPresent();
-        if (!device.PresentsOnOwnQueue()) device.QueuePresent();
+    constexpr std::uint32_t Frames = 4;
+    for (std::uint32_t frame = 0; frame < Frames; ++frame) {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            constexpr std::array<std::uint32_t, 4> Pattern{0x41414141u, 0x42424242u, 0x43434343u, 0x44444444u};
+            static_cast<void>(device.FillBuffer(AddressOf(block.Data()), 65536, Pattern));
+            Require(device.PresentDisplayBuffer(main, &plane), "FSR with an overlay plane: the present was not submitted");
+            device.FinishPresent();
+            if (!device.PresentsOnOwnQueue()) device.QueuePresent();
+        }
+        if (device.PresentsOnOwnQueue()) device.QueuePresent();
     }
-    if (device.PresentsOnOwnQueue()) device.QueuePresent();
-    Require(VulkanDevice::UpscaledPresents() - upscaled == 1u, "FSR with an overlay plane: a 960x540 display buffer in a 1084x610 window was not upscaled");
-    Require(VulkanDevice::PresentCounts().planes - planes == 1u, "FSR with an overlay plane: the plane was not composited over the upscaled output");
+    Require(VulkanDevice::UpscaledPresents() - upscaled == Frames, "FSR with an overlay plane: a 960x540 display buffer in a 1084x610 window was not upscaled");
+    Require(VulkanDevice::PresentCounts().planes - planes == Frames, "FSR with an overlay plane: the plane was not composited over the upscaled output");
 }
 
 void runChecks(const AgcDriver::PresentationWindow& window) {

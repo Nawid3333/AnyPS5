@@ -962,10 +962,11 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         o.averageFps = o.fpsWindowSeconds = std::nullopt;
         o.frameMs.reset();
         o.longestFrameMs.reset();
+        o.gpuBusyMs.reset();
     }
-    if (o.frameMs) {
+    for (auto* times : {&o.frameMs, &o.gpuBusyMs}) {
         const auto valid = [](double value) { return value >= 0.0 && value <= 1.0e9; };
-        if (!valid(o.frameMs->p50) || !valid(o.frameMs->p90) || !valid(o.frameMs->p99)) o.frameMs.reset();
+        if (*times && (!valid((*times)->p50) || !valid((*times)->p90) || !valid((*times)->p99))) times->reset();
     }
     if (!o.coverage.missing) o.functions.clear(), o.truncated.functions = 0;
     if (!o.coverage.shaders) o.shadersCompiled = o.shadersFailed = 0, o.cacheHits.reset(), o.shaderCompileMs.reset(), o.slowCompiles.reset();
@@ -1034,15 +1035,16 @@ std::string RenderReport(const Report& report) {
     json.Int("framesPresented", o.framesPresented);
     if (o.averageFps) json.Number("averageFps", *o.averageFps); else json.Null("averageFps");
     if (o.fpsWindowSeconds) json.Number("fpsWindowSeconds", *o.fpsWindowSeconds); else json.Null("fpsWindowSeconds");
-    if (o.frameMs) {
-        json.BeginObject("frameMs");
-        json.Number("p50", o.frameMs->p50);
-        json.Number("p90", o.frameMs->p90);
-        json.Number("p99", o.frameMs->p99);
+    const auto percentiles = [&](const char* name, const std::optional<FrameTimes>& times) {
+        if (!times) return json.Null(name);
+        json.BeginObject(name);
+        json.Number("p50", times->p50);
+        json.Number("p90", times->p90);
+        json.Number("p99", times->p99);
         json.EndObject();
-    } else {
-        json.Null("frameMs");
-    }
+    };
+    percentiles("frameMs", o.frameMs);
+    percentiles("gpuBusyMs", o.gpuBusyMs);
     if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
     if (report.redZone) {
         json.BeginObject("redZone");
@@ -1712,6 +1714,12 @@ void Collector::NoteFramePresented() {
     lastFrameNanos = now;
 }
 
+void Collector::NoteGpuBusy(double milliseconds) {
+    if (!started_) return;
+    std::lock_guard guard(frameMutex);
+    gpuBusyTimes.Push(milliseconds);
+}
+
 std::vector<double> Collector::FrameTimesMilliseconds() const {
     std::lock_guard guard(frameMutex);
     return frameTimes.Values();
@@ -1873,15 +1881,20 @@ Observations Collector::Observe() const {
         o.fpsWindowSeconds = window;
         o.averageFps = static_cast<double>(o.framesPresented - 1) / window;
     }
+    std::vector<double> intervals, gpuBusy;
     {
         std::lock_guard guard(frameMutex);
         if (longestFrameNanos >= 0) o.longestFrameMs = static_cast<double>(longestFrameNanos) / 1.0e6;
+        intervals = frameTimes.Values();
+        gpuBusy = gpuBusyTimes.Values();
     }
-    auto intervals = FrameTimesMilliseconds();
-    if (!intervals.empty()) {
-        std::sort(intervals.begin(), intervals.end());
-        o.frameMs = FrameTimes{FramePercentile(intervals, 0.5), FramePercentile(intervals, 0.9), FramePercentile(intervals, 0.99)};
-    }
+    const auto percentiles = [](std::vector<double>& times) -> std::optional<FrameTimes> {
+        if (times.empty()) return std::nullopt;
+        std::ranges::sort(times);
+        return FrameTimes{FramePercentile(times, 0.5), FramePercentile(times, 0.9), FramePercentile(times, 0.99)};
+    };
+    o.frameMs = percentiles(intervals);
+    o.gpuBusyMs = percentiles(gpuBusy);
     o.shadersCompiled = compiled;
     o.shadersFailed = failedShaders;
     if (settings.coverage.shaders) {
@@ -2192,6 +2205,10 @@ extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept {
 
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
     if (collector != nullptr) collector->NoteFramePresented();
+}
+
+extern "C" void LibcRunReportGpuBusy_nid_no_patch(double milliseconds) noexcept {
+    if (collector != nullptr) collector->NoteGpuBusy(milliseconds);
 }
 
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept {

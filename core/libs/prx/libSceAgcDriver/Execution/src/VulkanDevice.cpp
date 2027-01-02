@@ -1550,9 +1550,10 @@ struct VulkanDevice::State {
             if (missing != 0 && !force && newest < range.afterSerial + Graphics::Recorder::CompletedRingSize / 2) break;
             retiredRanges.pop_front();
             double busyMs = 0, firstNs = 0, lastNs = 0;
-            bool stamped = false;
+            bool stamped = false, unstamped = false;
             std::uint64_t checked = 0, overwritten = 0;
             for (const auto& batch : batches) {
+                unstamped |= batch.gpuEndNs == 0;
                 if (batch.gpuEndNs > batch.gpuStartNs) {
                     busyMs += (batch.gpuEndNs - batch.gpuStartNs) / 1e6;
                     firstNs = stamped ? std::min(firstNs, batch.gpuStartNs) : batch.gpuStartNs;
@@ -1568,7 +1569,10 @@ struct VulkanDevice::State {
             }
             const double gapMs = stamped ? (lastNs - firstNs) / 1e6 - busyMs : 0;
             if (auto* frame = PerformanceContext::Current()) frame->NoteRetired(0, busyMs, gapMs);
-            if (stamped && missing == 0) Graphics::Recorder::NoteFrameGpuBusy(busyMs);
+            if (stamped && missing == 0) {
+                Graphics::Recorder::NoteFrameGpuBusy(busyMs);
+                if (!unstamped) LibcRunReportGpuBusy_nid_no_patch(busyMs);
+            }
             presentCounters.gpuBusyMs += busyMs;
             presentCounters.gpuGapMs += gapMs;
             presentCounters.gpuUnread += missing;

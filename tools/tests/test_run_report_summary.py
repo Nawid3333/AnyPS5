@@ -430,10 +430,12 @@ class RunReportSummaryTests(unittest.TestCase):
         report["run"]["milestones"]["firstPresent"] = 22
         report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
         report["run"]["longestFrameMs"] = 41.2
+        report["run"]["gpuBusyMs"] = {"p50": 9, "p90": 12.5, "p99": 14}
         report["run"]["redZone"] = {"leaves": 760, "unframed": 6, "imagesWithoutBounds": 1}
         summary = render(report)
         self.assertIn("Build: v0.2.0, commit 0123456789ab, clean", summary)
         self.assertIn("Frame times: p50 16.50 ms, p90 18.25 ms, p99 24.00 ms; longest 41.20 ms", summary)
+        self.assertIn("GPU work per frame: p50 9.00 ms, p90 12.50 ms, p99 14.00 ms", summary)
         self.assertIn("Red-zone: 6/760 unframed, 1 image without bounds", summary)
         self.assertIn("Stop: missing-function (runtime-stop) at core/libs/prx/libSceNpTrophy/Export.cpp:42:", summary)
 
@@ -446,6 +448,7 @@ class RunReportSummaryTests(unittest.TestCase):
         summary = render(report)
         self.assertNotIn("Build:", summary)
         self.assertNotIn("Frame times:", summary)
+        self.assertNotIn("GPU work per frame:", summary)
         self.assertIn("Stop: none (guest-exit):", summary)
 
     def test_recipe_identifies_truncated_input_recording(self):

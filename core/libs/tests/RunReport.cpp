@@ -168,7 +168,7 @@ void SerializeTests() {
     for (const char* part : {"{\n  \"format\": \"anyps5-report\",\n  \"version\": 1,\n  \"generated\": \"2026-10-29T12:00:00Z\",\n  \"anyps5\": {\n    \"commit\": \"40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01\",\n    \"release\": \"v0.1.3\",\n    \"modified\": false\n  },\n",
                              "  \"game\": {\n    \"titleId\": \"PPSA12345\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
                              "  \"system\": {\n    \"os\": \"linux\",\n    \"osVersion\": null,\n    \"cpu\": null,\n    \"ramGiB\": null,\n    \"gpu\": null\n  },\n",
-                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"longestFrameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
+                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"gpuBusyMs\": null,\n    \"longestFrameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
                              "  \"coverage\": {\n    \"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false,\n    \"unsupported\": false,\n    \"imageFormats\": false,\n    \"descriptors\": false\n  },\n",
                              "  \"truncated\": {\n    \"functions\": 0,\n    \"unsupported\": 0,\n    \"imageFormats\": 0,\n    \"descriptors\": 0\n  },\n  \"missing\": {\n    \"functions\": []\n  },\n",
                              "  \"shaders\": {\n    \"compiled\": 0,\n    \"failed\": 0,\n    \"unsupported\": [],\n    \"imageFormats\": [],\n    \"descriptors\": []\n  },\n",
@@ -1315,6 +1315,32 @@ void FrameTimesReportTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"p99\": 3.000"), "covered frame percentiles must be written");
 }
 
+void GpuBusyTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    collector.NoteGpuBusy(99.0);
+    Require(collector.Start(), "the collector did not start");
+    for (int index = 0; index < 3; ++index) collector.NoteFramePresented();
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"gpuBusyMs\": null"), "a run without a measured frame has GPU times");
+    Directory second, other;
+    RunReport::Collector measured(Covered(second.path, other.path, IdB));
+    Require(measured.Start(), "the collector did not start");
+    for (const double milliseconds : {30.0, 10.0, 20.0}) measured.NoteGpuBusy(milliseconds);
+    measured.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto text = Read(measured.ReportPath());
+    Require(Contains(text, "\"gpuBusyMs\": {\n      \"p50\": 20.000,\n      \"p90\": 30.000,\n      \"p99\": 30.000\n    }"), "the GPU times are not the measured ones: " + text);
+    Require(Contains(text, "\"frameMs\": null"), "the GPU times went into the frame times: " + text);
+    RunReport::Report report;
+    report.observed.coverage.milestones = true;
+    report.observed.gpuBusyMs = RunReport::FrameTimes{1.0, 2.0, 2.0e9};
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"gpuBusyMs\": null"), "a GPU time out of range must not be written");
+    report.observed.gpuBusyMs = RunReport::FrameTimes{1.0, 2.0, 3.0};
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"gpuBusyMs\": {"), "covered GPU times must be written");
+    report.observed.coverage.milestones = false;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"gpuBusyMs\": null"), "a run without milestone coverage must not show GPU times");
+}
+
 void LongestFrameTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -2028,6 +2054,7 @@ int main(int argc, char** argv) {
         Run("frame-percentile", FramePercentileTest);
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
+        Run("gpu-busy", GpuBusyTest);
         Run("longest-frame", LongestFrameTest);
         Run("red-zone-record", RedZoneRecordTest);
         Run("compile-time-total", CompileTimeTest);

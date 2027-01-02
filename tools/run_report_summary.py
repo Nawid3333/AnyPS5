@@ -130,21 +130,19 @@ def render_red_zone(run):
     return summary
 
 
+def render_percentiles(times):
+    if not isinstance(times, dict):
+        return None
+    return ", ".join(f"{label} {format_ms(times[label])} ms" for label in ("p50", "p90", "p99")
+                     if is_finite_number(times.get(label)) and times[label] >= 0) or None
+
+
 def render_frame_times(run):
-    parts = []
-    frame_ms = run.get("frameMs")
-    if isinstance(frame_ms, dict):
-        percentiles = []
-        for label in ("p50", "p90", "p99"):
-            value = frame_ms.get(label)
-            if is_finite_number(value) and value >= 0:
-                percentiles.append(f"{label} {format_ms(value)} ms")
-        if percentiles:
-            parts.append(", ".join(percentiles))
+    parts = [render_percentiles(run.get("frameMs"))]
     longest = run.get("longestFrameMs")
     if is_finite_number(longest) and longest >= 0:
         parts.append(f"longest {format_ms(longest)} ms")
-    return "; ".join(parts) if parts else None
+    return "; ".join(filter(None, parts)) or None
 
 
 def render_recipe(recipe, report_run_id):
@@ -222,6 +220,9 @@ def render(report, recipe=None):
         frame_times = render_frame_times(run) if has_intervals else None
         if frame_times:
             lines.append(f"Frame times: {frame_times}")
+        gpu_times = render_percentiles(run.get("gpuBusyMs")) if frames else None
+        if gpu_times:
+            lines.append(f"GPU work per frame: {gpu_times}")
     else:
         lines.append("Rendering: milestone data was not collected")
     red_zone = render_red_zone(run)
