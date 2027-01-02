@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_guest_gpu_clock_tests tests/GuestGpuClock.cpp)
+    target_include_directories(agc_guest_gpu_clock_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_guest_gpu_clock_tests PRIVATE libc)
+    add_test(NAME agc_guest_gpu_clock COMMAND agc_guest_gpu_clock_tests)
+    set_tests_properties(agc_guest_gpu_clock PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_guest_gpu_clock PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestGpuClock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1281,6 +1282,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
             frame->IncludeSubmission(accepted, now, now, now, true);
             frame->SetFlip(accepted, 0, now, now);
             ++flipsCounted;
+            NoteFlipOnGuestGpuClock();
             submission.flips.begin()->second->GpuReady(frame);
             lock.unlock();
             Graphics::NoteHostImportFrame();

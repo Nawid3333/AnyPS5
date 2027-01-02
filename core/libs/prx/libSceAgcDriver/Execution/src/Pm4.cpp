@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestGpuClock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libc/include/General.hpp"
@@ -106,12 +107,12 @@ std::uint64_t address(std::uint32_t low, std::uint32_t high) {
 
 using GcnSystemCounterTicks = std::chrono::duration<std::uint64_t, std::ratio<1, 800000000>>;
 
-const auto GcnSystemCounterStart = std::chrono::steady_clock::now();
+const auto GcnSystemCounterStart = GuestGpuClock::HostNanos();
 
 std::uint64_t ReleaseMemValue(std::span<const std::uint32_t> packet) {
     const auto dataSelect = packet[2] >> 29u;
-    if (dataSelect == 3) return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10);
-    if (dataSelect == 4) return std::chrono::duration_cast<GcnSystemCounterTicks>(std::chrono::steady_clock::now() - GcnSystemCounterStart).count();
+    if (dataSelect == 3) return GuestGpuClock::Now() / 10;
+    if (dataSelect == 4) return std::chrono::duration_cast<GcnSystemCounterTicks>(std::chrono::nanoseconds(GuestGpuClock::Now() - GcnSystemCounterStart)).count();
     return address(packet[5], packet[6]);
 }
 
@@ -219,7 +220,7 @@ std::uint32_t copyDataCount(std::span<const std::uint32_t> packet) {
 }
 
 std::uint64_t gpuClockCount() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10);
+    return GuestGpuClock::Now() / 10;
 }
 
 std::uint32_t registerBankBase(std::uint32_t offset) {

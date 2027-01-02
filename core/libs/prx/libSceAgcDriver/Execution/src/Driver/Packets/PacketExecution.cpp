@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestGpuClock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -27,6 +28,21 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+namespace AgcDriver {
+
+void NoteFlipOnGuestGpuClock() {
+    if (!GuestGpuClock::Enabled()) return;
+    Graphics::Recorder::RequestBatchStamps();
+    const auto [frames, busyMs] = Graphics::Recorder::FrameGpuBusy();
+    GuestGpuClock::Instance().FrameEnds(GuestGpuClock::HostNanos(), frames, busyMs);
+    static std::atomic<std::uint64_t> flips{0};
+    if (++flips % 64 != 32) return;
+    const auto [share, cardMs] = GuestGpuClock::Instance().ShareAndCardMs();
+    ProfilePrint_nid_no_patch("[gpu clock] runs at %.2f of the host's clock inside a frame, the card works %.1f ms a frame (%llu frames measured)\n", share, cardMs, static_cast<unsigned long long>(frames));
+}
+
+}
 
 namespace AgcDriver::DriverDetail {
 
@@ -558,6 +574,7 @@ void Driver::execute(Submission& submission) {
                 if (localDevice != nullptr) localDevice->FlipBatches(batchesAtFlip, unsignaledAtFlip);
             }
             ++flipsCounted;
+            NoteFlipOnGuestGpuClock();
             Graphics::NoteHostImportFrame();
             if (batchesAtFlip != 0) flipSerial = batchesAtFlip;
             flipBatchesUnsignaled += unsignaledAtFlip;
