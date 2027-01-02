@@ -403,18 +403,51 @@ bool NamesHost(std::string_view text, const HostIdentifiers& host) {
     return false;
 }
 
+bool HoldsPath(const std::string& text) {
+    static const std::regex& paths = *new std::regex(R"((^|[\s"'`(=,;:|<>\[{])(/[^\s/]|~/|%[A-Za-z_]+%|[A-Za-z]:[\\/]|\\\\|file:))");
+    return std::regex_search(text, paths);
+}
+
+bool HoldsPrivateText(const std::string& text, const HostIdentifiers& host) {
+    if (std::ranges::any_of(text, [](unsigned char character) { return character < 0x20u || character == 0x7fu; })) return true;
+    if (NamesHost(text, host) || text.find('@') != std::string::npos || text.find("://") != std::string::npos) return true;
+    static const std::regex& addresses = *new std::regex(R"(((^|[^0-9])\d{1,3}(\.\d{1,3}){3}($|[^0-9]))|(([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})|((^|[^0-9A-Za-z:])(([0-9A-Fa-f]{1,4})?:){2,7}[0-9A-Fa-f]{0,4}($|[^0-9A-Za-z:]))|(\d{8,})|([0-9A-Fa-f]{16,})|([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}))");
+    return std::regex_search(text, addresses) || HoldsPath(text);
+}
+
+std::optional<std::string> StopText(std::string_view text, const HostIdentifiers& host) {
+    static const std::regex& programAddresses = *new std::regex("(@pc=)?0x[0-9A-Fa-f]{1,12}(?![0-9A-Fa-f]|[:-][0-9A-Fa-f]{1,4}[:-])");
+    constexpr std::string_view redacted = "[redacted]", more = "...";
+    std::size_t characters = 0, length = 0;
+    text = text.substr(0, text.find_first_of("\r\n"));
+    HostIdentifiers spaced;
+    std::ranges::copy_if(host.words, std::back_inserter(spaced.words), [](const std::string& word) { return word.find(' ') != std::string::npos; });
+    if (!ValidUtf8(text, characters) || NamesHost(text, spaced)) return std::nullopt;
+    std::string result;
+    for (bool last = false; !last;) {
+        const auto word = text.substr(0, text.find(' '));
+        text.remove_prefix(std::min(word.size() + 1u, text.size()));
+        static_cast<void>(ValidUtf8(word, characters));
+        const bool fits = characters <= MaxTextCharacters;
+        const auto judged = fits ? std::regex_replace(std::string(word), programAddresses, "0") : std::string();
+        const bool ends = !fits || HoldsPath(judged);
+        const bool kept = !ends && !NamesHost(word, host) && !HoldsPrivateText(judged, host);
+        last = ends || text.empty();
+        length += (result.empty() ? 0u : 1u) + (kept ? characters : redacted.size());
+        if (length + (last ? 0u : more.size()) > MaxTextCharacters) return result.empty() ? std::nullopt : std::optional(result.append(more));
+        if (!result.empty()) result += ' ';
+        result += kept ? word : redacted;
+    }
+    return result.empty() ? std::nullopt : std::optional(std::move(result));
+}
+
 }
 
 std::optional<std::string> SafeText(std::string_view text, const HostIdentifiers& host) {
     std::size_t characters = 0;
     if (text.empty() || !ValidUtf8(text, characters) || characters > MaxTextCharacters) return std::nullopt;
-    if (std::ranges::any_of(text, [](unsigned char character) { return character < 0x20u || character == 0x7fu; })) return std::nullopt;
-    if (NamesHost(text, host)) return std::nullopt;
-    static const std::regex& addresses = *new std::regex(R"(((^|[^0-9])\d{1,3}(\.\d{1,3}){3}($|[^0-9]))|(([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})|((^|[^0-9A-Za-z:])(([0-9A-Fa-f]{1,4})?:){2,7}[0-9A-Fa-f]{0,4}($|[^0-9A-Za-z:]))|(\d{8,})|([0-9A-Fa-f]{16,})|([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}))");
-    static const std::regex& paths = *new std::regex(R"((^|[\s"'(=,;:|<>\[{])(/[^\s/]|~/|%[A-Za-z_]+%|[A-Za-z]:[\\/]|\\\\|file:))");
-    const std::string owned(text);
-    if (owned.find('@') != std::string::npos || owned.find("://") != std::string::npos) return std::nullopt;
-    if (std::regex_search(owned, addresses) || std::regex_search(owned, paths)) return std::nullopt;
+    std::string owned(text);
+    if (HoldsPrivateText(owned, host)) return std::nullopt;
     return owned;
 }
 
@@ -841,7 +874,7 @@ Report Sanitized(Report report, const HostIdentifiers& host) {
         report.stop.source = SafeText(*report.stop.source, host);
         if (report.stop.source && (report.stop.source->find("..") != std::string::npos || !std::regex_match(*report.stop.source, std::regex(R"([A-Za-z0-9_][A-Za-z0-9_./+-]{0,254}:[0-9]{1,9})")))) report.stop.source.reset();
     }
-    if (report.stop.message) report.stop.message = SafeText(*report.stop.message, host);
+    if (report.stop.message) report.stop.message = StopText(*report.stop.message, host);
     if (report.os && *report.os != "linux" && *report.os != "windows" && *report.os != "macos") report.os.reset();
     const auto versionNames = MachineNames(host, true);
     const auto machineNames = MachineNames(host, false);

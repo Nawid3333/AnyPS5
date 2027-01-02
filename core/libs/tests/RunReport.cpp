@@ -146,6 +146,60 @@ void PrivacyTests() {
     Require(!RunReport::SafeText(wide + "\xc3\xa9", host).has_value(), "301 two-byte characters were kept");
 }
 
+void StopTextTest() {
+    RunReport::HostIdentifiers host;
+    host.words = {"canaryuser", "canary-host-7", "/home/canaryuser", "Ann Canary", "0xdeadbeef"};
+    const std::string recompile = "compute shader 0x11d049aa00: shader 0x11d049aa00 stage 0: ShaderRecompiler::Recompile: GetImageResource dword 0 is not a valid runtime value; chain: ReadConstBuffer@pc=0x0000cd44(GetBufferResource(Phi, Phi), Immediate)";
+    const std::string unnamed = "The runtime stopped the run on an error it reported.";
+    const std::string word = std::string(99, 'z') + " ";
+    std::string wide;
+    for (int index = 0; index < 300; ++index) wide += "\xc3\xa9";
+    const std::pair<std::string, std::string> cases[] = {
+        {recompile, recompile},
+        {recompile + "\nRecompileRequest:\nNVNQQWoAAAAAAKpJ0BEAAADDrAAAAAAA", recompile},
+        {"sceNpUncaught not implemented\r\nmore", "sceNpUncaught not implemented"},
+        {"fixed mapping 0xf000000000+0xd00000 overlaps 0xb617000000", "fixed mapping 0xf000000000+0xd00000 overlaps 0xb617000000"},
+        {"two  spaces", "two  spaces"},
+        {"user 123456789012 or 0x0123456789abcdef failed: -2", "user [redacted] or [redacted] failed: -2"},
+        {"mail alice@example.com from 192.168.1.20 by canaryuser: refused", "mail [redacted] from [redacted] by [redacted] refused"},
+        {"cannot open C:\\Users\\Some One\\save: denied", "cannot open [redacted]"},
+        {"cannot open \"/home/some one/save\": denied", "cannot open [redacted]"},
+        {"cannot open `C:\\Users\\Some One\\save`\nretry", "cannot open [redacted]"},
+        {"fault at 0x123456789012 and @pc=0x1234567890123", "fault at 0x123456789012 and [redacted]"},
+        {"adapter (@pc=0xAA-BB-CC-DD-EE-FF) or 0xAA:BB:CC:DD:EE:FF, range 0x11d049aa00-0x11d049ab00", "adapter [redacted] or [redacted] range 0x11d049aa00-0x11d049ab00"},
+        {"resource 0xa1b2c3d4-e5f6-4a3b-8c9d-aabbccddeeff failed", "resource [redacted] failed"},
+        {"Jos\xc3\xa9 caf\xc3\xa9", "Jos\xc3\xa9 caf\xc3\xa9"},
+        {"user 0xdeadbeef refused", "user [redacted] refused"},
+        {"cannot open C:\\Users\\canaryuser\\My Files\\save", "cannot open [redacted]"},
+        {std::string(300, 'z'), std::string(300, 'z')},
+        {std::string(301, 'z') + " fault", "[redacted]"},
+        {wide, wide},
+        {wide + " fault", unnamed},
+        {word + word + std::string(100, 'y'), word + word + std::string(100, 'y')},
+        {word + word + std::string(101, 'y'), word + word.substr(0, 99) + "..."},
+        {word + word + std::string(97, 'y') + " a", word + word + std::string(97, 'y') + " a"},
+        {word + word + std::string(97, 'y') + " abc", word + word + std::string(97, 'y') + "..."},
+        {word + word + std::string(98, 'y') + " abc", word + word.substr(0, 99) + "..."},
+        {word + word + std::string(92, 'y') + " a@b", word + word + std::string(92, 'y') + "..."},
+        {word + word + "a@b " + std::string(85, 'y') + " more", word + word + "[redacted] " + std::string(85, 'y') + "..."},
+        {word + word + std::string(95, '9'), word + word + "[redacted]"},
+        {word + std::string(5000, '9') + " fault", word + "[redacted]"},
+        {"", unnamed},
+        {"\nonly a second line", unnamed},
+        {"bad utf8 \xc3\x28", unnamed},
+        {"saved by Ann Canary", unnamed},
+        {word + word + word + "saved by Ann Canary", unnamed},
+    };
+    for (const auto& [text, expected] : cases) {
+        RunReport::Report report;
+        report.exit = RunReport::Exit::Abort;
+        report.stop = {RunReport::Kind::Other, RunReport::Reason::RuntimeStop, std::nullopt, text};
+        const auto written = RunReport::Serialize(report, host);
+        const auto message = written.find("\"message\": ");
+        Require(Contains(written, "\"message\": \"" + expected + "\""), "the report of a run that stopped on '" + text + "' has " + written.substr(message, written.find('\n', message) - message));
+    }
+}
+
 RunReport::Report SampleReport() {
     RunReport::Report report;
     report.generated = "2026-10-29T12:00:00Z";
@@ -1976,6 +2030,7 @@ int main(int argc, char** argv) {
         Self = fs::absolute(argv[0]);
         Run("toggle", ToggleTests);
         Run("privacy", PrivacyTests);
+        Run("stop-text", StopTextTest);
         Run("serialize", SerializeTests);
         Run("finish", FinishTests);
         Run("signal-quit", SignalQuitTests);

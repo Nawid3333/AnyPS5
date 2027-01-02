@@ -111,7 +111,7 @@ Values pass through the same text filter as the report, so a path or a user name
 
 ## Stop
 
-`stop.kind` is `none` and `stop.reason` is `guest-exit` for a run that ended through the exit path. When the host asked the app to quit first, `stop.reason` is `quit-requested`: the message is `The window was closed.` when the window was closed, and says the run was asked to quit without its window being closed when the request came another way, such as SIGTERM from `timeout`, Ctrl+C or a Quit command. A run that ended in `std::terminate` has `stop.reason` `runtime-stop`: `stop.kind` is `missing-function` with the function and its `source` when a function that is not implemented threw, otherwise `other` with the exception's text as the message. The schema lists the other kinds and reasons; this build writes only these.
+`stop.kind` is `none` and `stop.reason` is `guest-exit` for a run that ended through the exit path. When the host asked the app to quit first, `stop.reason` is `quit-requested`: the message is `The window was closed.` when the window was closed, and says the run was asked to quit without its window being closed when the request came another way, such as SIGTERM from `timeout`, Ctrl+C or a Quit command. A run that ended in `std::terminate` has `stop.reason` `runtime-stop`: `stop.kind` is `missing-function` with the function and its `source` when a function that is not implemented threw, otherwise `other` with the exception's text as the message. Of that text the report keeps the first line, at most 300 characters; a longer one ends after a word with `...`. Program addresses stay, a word the privacy filter refuses shows as `[redacted]`, and nothing after the start of a path is kept. The schema lists the other kinds and reasons; this build writes only these.
 
 ## What `system` holds
 
@@ -176,4 +176,4 @@ Lists are sorted by count, highest first. They hold at most 200 entries (`missin
 
 ## Privacy
 
-Only known, structured values are copied. Free-form text the runtime can't vouch for is left out (null). The file holds no usernames, home paths, hostnames, IP or MAC addresses, serial numbers, account IDs, save data or screenshots. Paths are relative to the AnyPS5 source tree.
+Only known, structured values are copied. Free-form text the runtime can't vouch for is left out (null); in `stop.message` a refused word shows as `[redacted]`. The file holds no usernames, home paths, hostnames, IP or MAC addresses, serial numbers, account IDs, save data or screenshots. Paths are relative to the AnyPS5 source tree.
